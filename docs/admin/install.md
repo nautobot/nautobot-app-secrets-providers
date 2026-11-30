@@ -41,7 +41,7 @@ pip install nautobot-secrets-providers[azure]
 The Bitwarden Secrets Manager provider requires the `bitwarden-sdk` library. This can easily be installed along with the app using the following command:
 
 ```no-highlight
-pip install nautobot-secrets-providers[bitwarden]
+pip install nautobot-secrets-providers[bitwarden-secrets-manager]
 ```
 
 #### Delinea/Thycotic Secret Server
