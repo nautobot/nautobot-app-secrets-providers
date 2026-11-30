@@ -22,7 +22,7 @@ class BitwardenSecretsProvider(SecretsProvider):
     is_available = BitwardenClient is not None
 
     class ParametersForm(BootstrapMixin, forms.Form):
-        """Required parameters for HashiCorp Vault."""
+        """Required parameters for Bitwarden."""
 
         secret_name = forms.CharField(
             label="Secret Name",
