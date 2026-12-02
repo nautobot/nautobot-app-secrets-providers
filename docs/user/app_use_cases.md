@@ -50,3 +50,8 @@ This document describes common use-cases and scenarios for this App.
 
 ![Screenshot of secret using Password Manager Pro](../images/light/password-manager-pro-secrets-provider-add.png#only-light "Secret using Password Manager Pro"){ .on-glb }
 ![Screenshot of secret using Password Manager Pro](../images/dark/password-manager-pro-secrets-provider-add.png#only-dark "Secret using Password Manager Pro"){ .on-glb }
+
+---
+
+![Screenshot of secret using Bitwarden Secrets Manager](../images/light/bitwarden-vault-secrets-provider-add.png#only-light "Secret using Bitwarden Secrets Manager"){ .on-glb }
+![Screenshot of secret using Bitwarden Secrets Manager](../images/dark/bitwarden-vault-secrets-provider-add.png#only-dark "Secret using Bitwarden Secrets Manager"){ .on-glb }
