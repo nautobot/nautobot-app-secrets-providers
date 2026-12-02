@@ -1,7 +1,5 @@
 # Bitwarden Secrets Manager
 
-Requires a minimum of Python3.9
-
 ## Prerequisites
 
 You must create a Machine Account for the Bitwarden Project(s) you are trying to access. You can follow the [Machine Accounts](https://bitwarden.com/help/machine-accounts/) to assist with creating the Machine Account.
@@ -16,7 +14,7 @@ You must provide a mapping in `PLUGINS_CONFIG` within your `nautobot_config.py`,
 ```python
 PLUGINS_CONFIG = {
     "nautobot_secrets_providers": {
-        "bitwarden": {
+        "bitwarden_secrets_manager": {
             "api_url": os.getenv("BITWARDEN_API_URL"),
             "identity_url": os.getenv("BITWARDEN_IDENTITY_URL"),
             "org_id": os.getenv("BITWARDEN_ORG_ID"),
@@ -48,3 +46,10 @@ For cloud-hosted, `https://identity.bitwarden.com` or `https://identity.bitwarde
 > **Note:** The documentation differs on the above endpoint and shows `https://identity.bitwarden.com/connect/token`, however the above works with Nautobot. If you get authentication errors, you may need to try a different Identity endpoint.
 
 For self-hosted, `https://your.domain.com/identity/connect/token`.
+
+## Secret Lookup
+
+A Nautobot Secret can refer to a Bitwarden secret by its **Secret ID** (UUID) or by its **Secret Name**. If both are set, Nautobot uses the Secret ID.
+
+- **Secret ID** - Nautobot retrieves the secret with a single Bitwarden API request. Use this option if the Machine Account can access a large number of secrets.
+- **Secret Name** - Bitwarden can only retrieve a secret by its ID, so Nautobot first lists the names and IDs of all secrets that the Machine Account can access, and then retrieves the secret with the matching ID. Secret names must be unique among the secrets that the Machine Account can access.
