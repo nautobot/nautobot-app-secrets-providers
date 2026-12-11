@@ -1,0 +1,95 @@
+---
+# BeyondTrust Password Safe live integration tests.
+#
+# Runs the tests from scratch_beyondtrust_live_test.py against a real Password Safe Cloud tenant, but only
+# when the BeyondTrust integration code (or this workflow, or the test file) changes. Intended location:
+# .github/workflows/beyondtrust_live_tests.yml
+#
+# Before enabling:
+#   1. Commit the scratch test file at the path in LIVE_TEST_FILE below. Keep it outside the
+#      nautobot_secrets_providers package so `invoke unittest` does not import it (it calls nautobot.setup()).
+#   2. Add the repository secrets/variables listed in the job's `env` block (Settings > Secrets and variables).
+#   3. Optionally protect them with a GitHub environment named "beyondtrust" (required reviewers, branch rules).
+name: "BeyondTrust Integration Tests"
+
+concurrency:  # One run at a time: runs share one tenant, and overlapping release requests can conflict (4091).
+  group: "beyondtrust-live-tests"
+  cancel-in-progress: false
+
+on:  # yamllint disable-line rule:truthy
+  push:
+    branches:
+      - "main"
+      - "develop"
+    paths:
+      - "nautobot_secrets_providers/providers/beyondtrust.py"
+      - "development/beyondtrust_live_test.py"
+      - ".github/workflows/beyondtrust_live_tests.yml"
+  pull_request:
+    paths:
+      - "nautobot_secrets_providers/providers/beyondtrust.py"
+      - "development/beyondtrust_live_test.py"
+      - ".github/workflows/beyondtrust_live_tests.yml"
+  workflow_dispatch:
+    inputs:
+      allow_rotation:
+        description: "Run the destructive rotation test (changes the rotation account's password)"
+        type: "boolean"
+        default: false
+
+permissions:
+  contents: "read"
+
+env:
+  LIVE_TEST_FILE: "development/beyondtrust_live_test.py"
+
+jobs:
+  beyondtrust-live-tests:
+    name: "BeyondTrust live integration tests"
+    # Pull requests from forks do not receive repository secrets; skip them instead of failing in strict mode.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 20
+    environment: "beyondtrust"
+    env:
+      INVOKE_NAUTOBOT_SECRETS_PROVIDERS_LOCAL: "True"
+      # Fail, rather than skip, any test whose configuration is missing, so the job cannot pass by skipping.
+      BEYONDTRUST_INTEGRATION_STRICT: "true"
+      # Connection
+      BEYONDTRUST_BASE_URL: "${{ vars.BEYONDTRUST_BASE_URL }}"
+      BEYONDTRUST_CLIENT_ID: "${{ secrets.BEYONDTRUST_CLIENT_ID }}"
+      BEYONDTRUST_CLIENT_SECRET: "${{ secrets.BEYONDTRUST_CLIENT_SECRET }}"
+      BEYONDTRUST_API_KEY: "${{ secrets.BEYONDTRUST_API_KEY }}"
+      BEYONDTRUST_RUN_AS: "${{ secrets.BEYONDTRUST_RUN_AS }}"
+      BEYONDTRUST_VERIFY_SSL: "${{ vars.BEYONDTRUST_VERIFY_SSL || 'true' }}"
+      BEYONDTRUST_TIMEOUT: "${{ vars.BEYONDTRUST_TIMEOUT || '30' }}"
+      # Managed accounts (read-only)
+      BEYONDTRUST_SYSTEM_NAME: "${{ vars.BEYONDTRUST_SYSTEM_NAME }}"
+      BEYONDTRUST_ACCOUNT_NAME: "${{ vars.BEYONDTRUST_ACCOUNT_NAME }}"
+      BEYONDTRUST_DURATION_MINUTES: "${{ vars.BEYONDTRUST_DURATION_MINUTES || '1' }}"
+      # Managed account rotation: only on a manual run with allow_rotation checked.
+      BEYONDTRUST_ALLOW_ROTATION: "${{ github.event_name == 'workflow_dispatch' && inputs.allow_rotation && 'true' || 'false' }}"
+      BEYONDTRUST_ROTATION_SYSTEM_NAME: "${{ vars.BEYONDTRUST_ROTATION_SYSTEM_NAME }}"
+      BEYONDTRUST_ROTATION_ACCOUNT_NAME: "${{ vars.BEYONDTRUST_ROTATION_ACCOUNT_NAME }}"
+      BEYONDTRUST_ROTATION_TIMEOUT: "${{ vars.BEYONDTRUST_ROTATION_TIMEOUT || '180' }}"
+      # Secrets Safe
+      BEYONDTRUST_FOLDER_PATH: "${{ vars.BEYONDTRUST_FOLDER_PATH }}"
+      BEYONDTRUST_TITLE: "${{ vars.BEYONDTRUST_TITLE }}"
+      BEYONDTRUST_SECRET_ID: "${{ vars.BEYONDTRUST_SECRET_ID }}"
+    steps:
+      - name: "Check out repository code"
+        uses: "actions/checkout@v4"
+      - name: "Setup environment"
+        uses: "networktocode/gh-action-setup-poetry-environment@v7"
+        with:
+          poetry-version: "2.1.3"
+      - name: "Point the test file at the checkout"
+        # The scratch file hard-codes the local repo path in REPO; use the runner's workspace instead.
+        run: |
+          sed -i "s|^REPO = .*|REPO = \"${GITHUB_WORKSPACE}\"|" "${LIVE_TEST_FILE}"
+          grep -n '^REPO = ' "${LIVE_TEST_FILE}"
+      - name: "Run BeyondTrust live integration tests"
+        # SimpleTestCase only: no database or Redis service is needed.
+        run: "poetry run python \"${LIVE_TEST_FILE}\" -v"
