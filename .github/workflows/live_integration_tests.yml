@@ -90,6 +90,12 @@ jobs:
         run: |
           sed -i "s|^REPO = .*|REPO = \"${GITHUB_WORKSPACE}\"|" "${LIVE_TEST_FILE}"
           grep -n '^REPO = ' "${LIVE_TEST_FILE}"
+      - name: "Liveness check on BeyondTrust cloud"
+      - name: "Validate API version"
+      - name: "Generate Unique Identifier"  #Prior work - Ben/Gary
+      - name: "Determine if BeyondTrust tests are relevant"
       - name: "Run BeyondTrust live integration tests"
         # SimpleTestCase only: no database or Redis service is needed.
         run: "poetry run python \"${LIVE_TEST_FILE}\" -v"
+      - name: "Any additional Cleanup" # As needed.
+        if: always()

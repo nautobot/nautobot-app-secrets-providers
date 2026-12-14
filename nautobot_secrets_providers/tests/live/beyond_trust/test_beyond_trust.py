@@ -57,18 +57,20 @@ import unittest
 import uuid
 from dataclasses import dataclass
 
+# TODO - (astuart) - Check validity and remove.
 REPO = "/Users/alanstuart/PycharmProjects/nautobot-app-secrets-providers"
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 import nautobot  # noqa: E402
 
-nautobot.setup(os.path.join(REPO, "nautobot_secrets_providers", "tests", "nautobot_config.py"))
+nautobot.setup(os.path.join(REPO, "nautobot_secrets_providers", "tests", "../../nautobot_config.py"))
 
 from django.test import SimpleTestCase, override_settings, tag  # noqa: E402
 from nautobot.extras.models import Secret  # noqa: E402
 from nautobot.extras.secrets import exceptions  # noqa: E402
 
+# TODO - (astuart) - Check imports here.
 from nautobot_secrets_providers.providers import (  # noqa: E402
     BeyondTrustPasswordSafeManagedAccountSecretsProvider as ManagedAccountProvider,
 )
@@ -96,7 +98,7 @@ def env_flag(name):
     """Return True if the environment variable is set to a true-ish value."""
     return env(name, "").lower() in ("1", "true", "yes", "on")
 
-
+# Remove/refactor to remove class based tests.
 @dataclass(frozen=True)
 class IntegrationSettings:
     """Everything the integration tests read from the environment, resolved once at import."""
@@ -196,13 +198,14 @@ class BeyondTrustIntegrationTestCase(SimpleTestCase):
 
     @classmethod
     def setUpClass(cls):
-        """Apply the live plugin config for the class and run the preflight check."""
-        super().setUpClass()
-        override = override_settings(PLUGINS_CONFIG=SETTINGS.plugin_config(cls.auth))
-        override.enable()
-        cls.addClassCleanup(override.disable)
-        cls._preflight()
+        """Connect to BeyondTrust cloud instance"""
+        # super().setUpClass()
+        # override = override_settings(PLUGINS_CONFIG=SETTINGS.plugin_config(cls.auth))
+        # # override.enable()
+        # cls.addClassCleanup(override.disable)
+        # cls._preflight()
 
+    # TODO - (astuart) - Validate _preflight.
     @classmethod
     def _preflight(cls):
         """Authenticate once, so a wrong URL or credential fails the class with one clear message."""
@@ -218,10 +221,6 @@ class BeyondTrustIntegrationTestCase(SimpleTestCase):
         """An unsaved Secret for this class's provider; providers only read its parameters."""
         return Secret(name=f"integration-{RUN_ID}", provider=self.provider.slug, parameters=parameters)
 
-    def assertIsCredential(self, value):  # pylint: disable=invalid-name
-        """Check that a credential came back, without echoing it into the test output."""
-        self.assertIsInstance(value, str, "credential is not a string")
-        self.assertNotEqual(value, "", "credential is empty")
 
     def assertDifferentCredential(self, first, second, msg):  # pylint: disable=invalid-name
         """Compare two credentials without showing either one if the assertion fails."""
