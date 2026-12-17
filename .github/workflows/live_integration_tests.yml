@@ -90,10 +90,17 @@ jobs:
         run: |
           sed -i "s|^REPO = .*|REPO = \"${GITHUB_WORKSPACE}\"|" "${LIVE_TEST_FILE}"
           grep -n '^REPO = ' "${LIVE_TEST_FILE}"
-      - name: "Liveness check on BeyondTrust cloud"
-      - name: "Validate API version"
+      # - name: "Liveness check on BeyondTrust cloud" I do not think this is the best place to run this test.
+      # The integration tests will attempt to authenticate to the cloud and will fail out if they cannot reach it so it
+      # makes the liveness test somewhat redundant as a discrete step in the workflow.
+
+      # - name: "Validate API version" This should also be a test run in the integration tests after connectivity/auth is
+      # verified.
       - name: "Generate Unique Identifier"  #Prior work - Ben/Gary
-      - name: "Determine if BeyondTrust tests are relevant"
+
+      # - name: "Determine if BeyondTrust tests are relevant"
+      # This may be better accomplished by 3rd party Github Action integrations.
+
       - name: "Run BeyondTrust live integration tests"
         # SimpleTestCase only: no database or Redis service is needed.
         run: "poetry run python \"${LIVE_TEST_FILE}\" -v"

@@ -6,9 +6,10 @@ problems, or tenant configuration that differs from the documented response shap
 
 Conventions
 -----------
-* Opt-in. Every test is tagged `integration` and skipped unless the environment provides what it needs, so
-  the file is safe to run anywhere. Set BEYONDTRUST_INTEGRATION_STRICT=true (for example in a scheduled CI
-  job) to turn a missing configuration into a failure instead of a silent skip.
+* Opt-in. Every test is tagged `integration` and `beyondtrust`, and skipped unless the environment provides
+  what it needs, so the file is safe to run anywhere. Set BEYONDTRUST_INTEGRATION_STRICT=true (for example in
+  a scheduled CI job) to turn a missing configuration into a failure instead of a silent skip.
+* OAuth only, for now. API key authentication is disabled (commented out) and is not tested.
 * Fail fast. Each class checks connectivity and authentication once in setUpClass, so a bad URL or credential
   gives one clear error instead of one per test.
 * Read-only by default. Only `ManagedAccountRotationIntegrationTests` changes anything, it needs its own
@@ -25,8 +26,8 @@ Environment
 -----------
 Connection (every test):
     BEYONDTRUST_BASE_URL            https://<tenant>.ps.beyondtrustcloud.com/BeyondTrust/api/public/v3
-    BEYONDTRUST_CLIENT_ID + BEYONDTRUST_CLIENT_SECRET     OAuth client credentials, and/or
-    BEYONDTRUST_API_KEY + BEYONDTRUST_RUN_AS              API key with a run-as user
+    BEYONDTRUST_CLIENT_ID + BEYONDTRUST_CLIENT_SECRET     OAuth client credentials (required)
+    BEYONDTRUST_RUN_AS              optional run-as user, sent with OAuth requests
     BEYONDTRUST_VERIFY_SSL          "false" to skip TLS verification (default true)
     BEYONDTRUST_TIMEOUT             request timeout in seconds (default 30)
 
@@ -45,32 +46,28 @@ Secrets Safe:
 
 Running
 -------
-From the project's Poetry virtualenv:
-    python scratch_beyondtrust_live_test.py -v
-    python scratch_beyondtrust_live_test.py -v -k SecretsSafe       # one area
+Export the variables above (for example `set -a; source <env file>; set +a`), then from the repository root:
+    poetry run python nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py -v
+    poetry run python nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py -v -k SecretsSafe
+    poetry run python nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py -v \
+        OAuthAuthenticationIntegrationTests                         # one class (or Class.test_method)
 """
 
 import os
-import sys
 import time
 import unittest
 import uuid
 from dataclasses import dataclass
 
-# TODO - (astuart) - Check validity and remove.
-REPO = "/Users/alanstuart/PycharmProjects/nautobot-app-secrets-providers"
-if REPO not in sys.path:
-    sys.path.insert(0, REPO)
-
 import nautobot  # noqa: E402
 
-nautobot.setup(os.path.join(REPO, "nautobot_secrets_providers", "tests", "../../nautobot_config.py"))
+# Resolved from this file, not the working directory: nautobot_secrets_providers/tests/nautobot_config.py.
+nautobot.setup(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "nautobot_config.py"))
 
 from django.test import SimpleTestCase, override_settings, tag  # noqa: E402
 from nautobot.extras.models import Secret  # noqa: E402
 from nautobot.extras.secrets import exceptions  # noqa: E402
 
-# TODO - (astuart) - Check imports here.
 from nautobot_secrets_providers.providers import (  # noqa: E402
     BeyondTrustPasswordSafeManagedAccountSecretsProvider as ManagedAccountProvider,
 )
@@ -106,7 +103,7 @@ class IntegrationSettings:
     base_url: str = None
     client_id: str = None
     client_secret: str = None
-    api_key: str = None
+    # api_key: str = None
     run_as: str = None
     verify_ssl: bool = True
     timeout: int = 30
@@ -118,7 +115,7 @@ class IntegrationSettings:
             base_url=env("BEYONDTRUST_BASE_URL"),
             client_id=env("BEYONDTRUST_CLIENT_ID"),
             client_secret=env("BEYONDTRUST_CLIENT_SECRET"),
-            api_key=env("BEYONDTRUST_API_KEY"),
+            # api_key=env("BEYONDTRUST_API_KEY"),
             run_as=env("BEYONDTRUST_RUN_AS"),
             verify_ssl=env("BEYONDTRUST_VERIFY_SSL", "true").lower() != "false",
             timeout=int(env("BEYONDTRUST_TIMEOUT", "30")),
@@ -129,18 +126,22 @@ class IntegrationSettings:
         """True if OAuth client credentials are configured."""
         return bool(self.base_url and self.client_id and self.client_secret)
 
-    @property
-    def has_api_key(self):
-        """True if an API key and run-as user are configured."""
-        return bool(self.base_url and self.api_key and self.run_as)
+    # @property
+    # def has_api_key(self):
+    #     """True if an API key and run-as user are configured."""
+    #     return bool(self.base_url and self.api_key and self.run_as)
 
     @property
     def is_configured(self):
-        """True if at least one auth mode is configured."""
-        return self.has_oauth or self.has_api_key
+        """True if OAuth is configured, the only auth mode tested while API key auth is disabled."""
+        return self.has_oauth # or self.has_api_key
 
     def plugin_config(self, auth=None):
-        """Build the `beyondtrust_password_safe` plugin config, for one auth mode ("oauth"/"api_key") or the default."""
+        """Build the `beyondtrust_password_safe` plugin config for OAuth.
+
+        The "api_key" branch is kept for when API key auth returns, but it needs the `api_key` setting restored
+        first: with that field commented out, calling it raises AttributeError.
+        """
         auth = auth or ("oauth" if self.has_oauth else "api_key")
         config = {"base_url": self.base_url, "verify_ssl": self.verify_ssl, "timeout": self.timeout}
         if auth == "oauth":
@@ -178,8 +179,7 @@ def requires(condition, reason):
 
 
 CONNECTION_REASON = (
-    "Set BEYONDTRUST_BASE_URL and either BEYONDTRUST_CLIENT_ID/BEYONDTRUST_CLIENT_SECRET "
-    "or BEYONDTRUST_API_KEY/BEYONDTRUST_RUN_AS."
+    "Set BEYONDTRUST_BASE_URL, BEYONDTRUST_CLIENT_ID and BEYONDTRUST_CLIENT_SECRET."
 )
 
 
@@ -199,11 +199,11 @@ class BeyondTrustIntegrationTestCase(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
         """Connect to BeyondTrust cloud instance"""
-        # super().setUpClass()
-        # override = override_settings(PLUGINS_CONFIG=SETTINGS.plugin_config(cls.auth))
-        # # override.enable()
-        # cls.addClassCleanup(override.disable)
-        # cls._preflight()
+        super().setUpClass()
+        override = override_settings(PLUGINS_CONFIG=SETTINGS.plugin_config(cls.auth))
+        override.enable()
+        cls.addClassCleanup(override.disable)
+        cls._preflight()
 
     # TODO - (astuart) - Validate _preflight.
     @classmethod
@@ -221,6 +221,12 @@ class BeyondTrustIntegrationTestCase(SimpleTestCase):
         """An unsaved Secret for this class's provider; providers only read its parameters."""
         return Secret(name=f"integration-{RUN_ID}", provider=self.provider.slug, parameters=parameters)
 
+    def assertIsCredential(self, value):  # pylint: disable=invalid-name
+        """Check that a provider returned a usable credential: a non-empty string. The value is never shown."""
+        if not isinstance(value, str):
+            self.fail(f"expected the credential as a str, got {type(value).__name__}")
+        if not value.strip():
+            self.fail("the credential is empty or whitespace only")
 
     def assertDifferentCredential(self, first, second, msg):  # pylint: disable=invalid-name
         """Compare two credentials without showing either one if the assertion fails."""
@@ -249,14 +255,14 @@ class OAuthAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
         # setUpClass would already have failed if not; this test makes the result visible in the report.
 
 
-@requires(SETTINGS.has_api_key, "Set BEYONDTRUST_API_KEY and BEYONDTRUST_RUN_AS.")
-class ApiKeyAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
-    """An API key with a run-as user can sign in and sign out (exercised by the preflight in setUpClass)."""
-
-    auth = "api_key"
-
-    def test_api_key_sign_in_and_sign_out(self):
-        """SignAppIn succeeds for the configured key and run-as user, and Signout is accepted."""
+# @requires(SETTINGS.has_api_key, "Set BEYONDTRUST_API_KEY and BEYONDTRUST_RUN_AS.")
+# class ApiKeyAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
+#     """An API key with a run-as user can sign in and sign out (exercised by the preflight in setUpClass)."""
+#
+#     auth = "api_key"
+#
+#     def test_api_key_sign_in_and_sign_out(self):
+#         """SignAppIn succeeds for the configured key and run-as user, and Signout is accepted."""
 
 
 # --------------------------------------------------------------------------------------------------------------
