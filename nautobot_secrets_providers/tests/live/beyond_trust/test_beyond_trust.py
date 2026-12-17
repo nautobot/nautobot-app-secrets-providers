@@ -9,7 +9,8 @@ Conventions
 * Opt-in. Every test is tagged `integration` and `beyondtrust`, and skipped unless the environment provides
   what it needs, so the file is safe to run anywhere. Set BEYONDTRUST_INTEGRATION_STRICT=true (for example in
   a scheduled CI job) to turn a missing configuration into a failure instead of a silent skip.
-* OAuth only, for now. API key authentication is disabled (commented out) and is not tested.
+* Both auth modes. OAuth and API key authentication each have their own test class, and each runs when its
+  credentials are configured. The other tests use OAuth when it is configured, else the API key.
 * Fail fast. Each class checks connectivity and authentication once in setUpClass, so a bad URL or credential
   gives one clear error instead of one per test.
 * Read-only by default. Only `ManagedAccountRotationIntegrationTests` changes anything, it needs its own
@@ -26,23 +27,27 @@ Environment
 -----------
 Connection (every test):
     BEYONDTRUST_BASE_URL            https://<tenant>.ps.beyondtrustcloud.com/BeyondTrust/api/public/v3
-    BEYONDTRUST_CLIENT_ID + BEYONDTRUST_CLIENT_SECRET     OAuth client credentials (required)
-    BEYONDTRUST_RUN_AS              optional run-as user, sent with OAuth requests
-    BEYONDTRUST_VERIFY_SSL          "false" to skip TLS verification (default true)
-    BEYONDTRUST_TIMEOUT             request timeout in seconds (default 30)
+    BEYONDTRUST_CLIENT_ID + BEYONDTRUST_CLIENT_SECRET     OAuth client credentials, and/or
+    BEYONDTRUST_API_KEY + BEYONDTRUST_RUN_AS              API key with a run-as user
+    (BEYONDTRUST_RUN_AS is also sent with OAuth requests when set.)
+
+API version:
+    BEYONDTRUST_API_VERSION         expected REST API version, e.g. 3.2; must equal the provider's API_VERSION
 
 Managed accounts (read-only):
     BEYONDTRUST_SYSTEM_NAME, BEYONDTRUST_ACCOUNT_NAME
-    BEYONDTRUST_DURATION_MINUTES    release request duration (default 1)
 
 Managed account rotation (changes a password; use a throwaway account):
     BEYONDTRUST_ALLOW_ROTATION=true
     BEYONDTRUST_ROTATION_SYSTEM_NAME, BEYONDTRUST_ROTATION_ACCOUNT_NAME
-    BEYONDTRUST_ROTATION_TIMEOUT    seconds to wait for the new password (default 180)
 
 Secrets Safe:
     BEYONDTRUST_FOLDER_PATH + BEYONDTRUST_TITLE           lookup by path and title
     BEYONDTRUST_SECRET_ID                                 lookup by ID
+
+Fixed settings (set in code, not read from the environment):
+    TLS verification on, request timeout 30 seconds, release request duration 1 minute,
+    rotation wait 180 seconds, polling every 10 seconds.
 
 Running
 -------
@@ -74,6 +79,9 @@ from nautobot_secrets_providers.providers import (  # noqa: E402
 from nautobot_secrets_providers.providers import (  # noqa: E402
     BeyondTrustPasswordSafeSecretsSafeSecretsProvider as SecretsSafeProvider,
 )
+from nautobot_secrets_providers.providers.beyondtrust import (  # noqa: E402
+    API_VERSION as PROVIDER_API_VERSION,
+)
 
 RUN_ID = uuid.uuid4().hex[:8]
 REASON = f"Nautobot secrets provider integration test run {RUN_ID}"
@@ -103,7 +111,7 @@ class IntegrationSettings:
     base_url: str = None
     client_id: str = None
     client_secret: str = None
-    # api_key: str = None
+    api_key: str = None
     run_as: str = None
     verify_ssl: bool = True
     timeout: int = 30
@@ -115,10 +123,8 @@ class IntegrationSettings:
             base_url=env("BEYONDTRUST_BASE_URL"),
             client_id=env("BEYONDTRUST_CLIENT_ID"),
             client_secret=env("BEYONDTRUST_CLIENT_SECRET"),
-            # api_key=env("BEYONDTRUST_API_KEY"),
+            api_key=env("BEYONDTRUST_API_KEY"),
             run_as=env("BEYONDTRUST_RUN_AS"),
-            verify_ssl=env("BEYONDTRUST_VERIFY_SSL", "true").lower() != "false",
-            timeout=int(env("BEYONDTRUST_TIMEOUT", "30")),
         )
 
     @property
@@ -126,21 +132,22 @@ class IntegrationSettings:
         """True if OAuth client credentials are configured."""
         return bool(self.base_url and self.client_id and self.client_secret)
 
-    # @property
-    # def has_api_key(self):
-    #     """True if an API key and run-as user are configured."""
-    #     return bool(self.base_url and self.api_key and self.run_as)
+    @property
+    def has_api_key(self):
+        """True if an API key and run-as user are configured."""
+        return bool(self.base_url and self.api_key and self.run_as)
 
     @property
     def is_configured(self):
-        """True if OAuth is configured, the only auth mode tested while API key auth is disabled."""
-        return self.has_oauth # or self.has_api_key
+        """True if at least one auth mode (OAuth or API key) is configured."""
+        return self.has_oauth or self.has_api_key
 
     def plugin_config(self, auth=None):
-        """Build the `beyondtrust_password_safe` plugin config for OAuth.
+        """Build the `beyondtrust_password_safe` plugin config for one auth mode.
 
-        The "api_key" branch is kept for when API key auth returns, but it needs the `api_key` setting restored
-        first: with that field commented out, calling it raises AttributeError.
+        `auth` is "oauth" or "api_key"; None picks OAuth when it is configured, else the API key. Only the chosen
+        mode's credentials go in the config, because the provider prefers OAuth whenever a client ID and secret
+        are present.
         """
         auth = auth or ("oauth" if self.has_oauth else "api_key")
         config = {"base_url": self.base_url, "verify_ssl": self.verify_ssl, "timeout": self.timeout}
@@ -179,7 +186,8 @@ def requires(condition, reason):
 
 
 CONNECTION_REASON = (
-    "Set BEYONDTRUST_BASE_URL, BEYONDTRUST_CLIENT_ID and BEYONDTRUST_CLIENT_SECRET."
+    "Set BEYONDTRUST_BASE_URL and either BEYONDTRUST_CLIENT_ID/BEYONDTRUST_CLIENT_SECRET "
+    "or BEYONDTRUST_API_KEY/BEYONDTRUST_RUN_AS."
 )
 
 
@@ -205,7 +213,6 @@ class BeyondTrustIntegrationTestCase(SimpleTestCase):
         cls.addClassCleanup(override.disable)
         cls._preflight()
 
-    # TODO - (astuart) - Validate _preflight.
     @classmethod
     def _preflight(cls):
         """Authenticate once, so a wrong URL or credential fails the class with one clear message."""
@@ -255,14 +262,58 @@ class OAuthAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
         # setUpClass would already have failed if not; this test makes the result visible in the report.
 
 
-# @requires(SETTINGS.has_api_key, "Set BEYONDTRUST_API_KEY and BEYONDTRUST_RUN_AS.")
-# class ApiKeyAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
-#     """An API key with a run-as user can sign in and sign out (exercised by the preflight in setUpClass)."""
-#
-#     auth = "api_key"
-#
-#     def test_api_key_sign_in_and_sign_out(self):
-#         """SignAppIn succeeds for the configured key and run-as user, and Signout is accepted."""
+@requires(SETTINGS.has_api_key, "Set BEYONDTRUST_API_KEY and BEYONDTRUST_RUN_AS.")
+class ApiKeyAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
+    """An API key with a run-as user can sign in and sign out (exercised by the preflight in setUpClass)."""
+
+    auth = "api_key"
+
+    def test_api_key_sign_in_and_sign_out(self):
+        """SignAppIn succeeds for the configured key and run-as user, and Signout is accepted."""
+        # setUpClass would already have failed if not; this test makes the result visible in the report.
+
+
+# --------------------------------------------------------------------------------------------------------------
+# API version
+# --------------------------------------------------------------------------------------------------------------
+
+
+EXPECTED_API_VERSION = env("BEYONDTRUST_API_VERSION")
+
+
+class ApiVersionIntegrationTests(BeyondTrustIntegrationTestCase):
+    """The REST API version the provider sends (`?version=` on every request) is the expected one and is accepted.
+
+    This is the Password Safe public API version (for example 3.2 under /api/public/v3), not the product
+    version that GET /Configuration/Version reports.
+    """
+
+    @requires(EXPECTED_API_VERSION, "Set BEYONDTRUST_API_VERSION to the expected REST API version, for example 3.2.")
+    def test_provider_targets_expected_api_version(self):
+        """The provider's API_VERSION matches BEYONDTRUST_API_VERSION, so a version change is deliberate."""
+        self.assertEqual(
+            PROVIDER_API_VERSION,
+            EXPECTED_API_VERSION,
+            "the provider's API_VERSION differs from BEYONDTRUST_API_VERSION",
+        )
+
+    def test_tenant_accepts_api_version(self):
+        """An authenticated request made with the provider's API version is answered with 200.
+
+        GET /Configuration/Version is used because it needs no permission, so a failure here points at the
+        API version (or the connection) rather than at the account's rights.
+        """
+        secret = self.make_secret()
+        config = self.provider._get_config(secret)  # pylint: disable=protected-access
+        session, created = self.provider._authenticate(secret, config)  # pylint: disable=protected-access
+        self.addCleanup(self.provider._sign_out, secret, config, session, created)  # pylint: disable=protected-access
+
+        try:
+            self.provider._request(  # pylint: disable=protected-access
+                secret, config, session, "GET", "/Configuration/Version", params={"version": PROVIDER_API_VERSION}
+            )
+        except exceptions.SecretProviderError as err:
+            self.fail(f"BeyondTrust did not accept API version {PROVIDER_API_VERSION}: {err}")
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -272,7 +323,7 @@ class OAuthAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
 
 SYSTEM_NAME = env("BEYONDTRUST_SYSTEM_NAME")
 ACCOUNT_NAME = env("BEYONDTRUST_ACCOUNT_NAME")
-DURATION_MINUTES = env("BEYONDTRUST_DURATION_MINUTES", "1")
+DURATION_MINUTES = "1"
 
 
 @requires(SYSTEM_NAME and ACCOUNT_NAME, "Set BEYONDTRUST_SYSTEM_NAME and BEYONDTRUST_ACCOUNT_NAME.")
@@ -333,7 +384,7 @@ class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
     def test_unknown_account_is_reported_as_not_found(self):
         """An account that does not exist is reported as not found, not as a connection or auth failure."""
         with self.assertRaises(exceptions.SecretProviderError) as err:
-            self.provider.get_value_for_secret(self.secret(account_name=MISSING))
+            self.provider.get_value_for_secret(self.secret(account_name='MISSING'))
         # Depending on the tenant the filtered lookup answers an empty list (SecretValueNotFoundError) or a 404.
         if not isinstance(err.exception, exceptions.SecretValueNotFoundError):
             self.assertIn("[404]", str(err.exception))
@@ -368,7 +419,7 @@ class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
 
 ROTATION_SYSTEM_NAME = env("BEYONDTRUST_ROTATION_SYSTEM_NAME")
 ROTATION_ACCOUNT_NAME = env("BEYONDTRUST_ROTATION_ACCOUNT_NAME")
-ROTATION_TIMEOUT = int(env("BEYONDTRUST_ROTATION_TIMEOUT", "180"))
+ROTATION_TIMEOUT = 180  # Seconds; an int, because it is added to time.monotonic().
 POLL_INTERVAL = 10
 
 
