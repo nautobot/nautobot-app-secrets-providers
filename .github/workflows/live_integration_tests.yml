@@ -66,12 +66,10 @@ jobs:
       # Managed accounts (read-only)
       BEYONDTRUST_SYSTEM_NAME: "${{ vars.BEYONDTRUST_SYSTEM_NAME }}"
       BEYONDTRUST_ACCOUNT_NAME: "${{ vars.BEYONDTRUST_ACCOUNT_NAME }}"
-      BEYONDTRUST_DURATION_MINUTES: "${{ vars.BEYONDTRUST_DURATION_MINUTES || '1' }}"
       # Managed account rotation: only on a manual run with allow_rotation checked.
       BEYONDTRUST_ALLOW_ROTATION: "${{ github.event_name == 'workflow_dispatch' && inputs.allow_rotation && 'true' || 'false' }}"
       BEYONDTRUST_ROTATION_SYSTEM_NAME: "${{ vars.BEYONDTRUST_ROTATION_SYSTEM_NAME }}"
       BEYONDTRUST_ROTATION_ACCOUNT_NAME: "${{ vars.BEYONDTRUST_ROTATION_ACCOUNT_NAME }}"
-      BEYONDTRUST_ROTATION_TIMEOUT: "${{ vars.BEYONDTRUST_ROTATION_TIMEOUT || '180' }}"
       # Secrets Safe
       BEYONDTRUST_FOLDER_PATH: "${{ vars.BEYONDTRUST_FOLDER_PATH }}"
       BEYONDTRUST_TITLE: "${{ vars.BEYONDTRUST_TITLE }}"
@@ -88,19 +86,8 @@ jobs:
         run: |
           sed -i "s|^REPO = .*|REPO = \"${GITHUB_WORKSPACE}\"|" "${LIVE_TEST_FILE}"
           grep -n '^REPO = ' "${LIVE_TEST_FILE}"
-      # - name: "Liveness check on BeyondTrust cloud" I do not think this is the best place to run this test.
-      # The integration tests will attempt to authenticate to the cloud and will fail out if they cannot reach it so it
-      # makes the liveness test somewhat redundant as a discrete step in the workflow.
-
-      # - name: "Validate API version" This should also be a test run in the integration tests after connectivity/auth is
-      # verified.
-      - name: "Generate Unique Identifier"  #Prior work - Ben/Gary
-
-      # - name: "Determine if BeyondTrust tests are relevant"
-      # This may be better accomplished by 3rd party Github Action integrations.
-
       - name: "Run BeyondTrust live integration tests"
+        # TODO - (astuart) - Add discriminator here.
         # SimpleTestCase only: no database or Redis service is needed.
         run: "poetry run python \"${LIVE_TEST_FILE}\" -v"
-      - name: "Any additional Cleanup" # As needed.
-        if: always()
+

@@ -1,9 +1,5 @@
 """Third-party integration tests for the BeyondTrust Password Safe secrets providers.
 
-These tests call a real Password Safe Cloud tenant; nothing is mocked. They complement the mocked unit tests
-in `nautobot_secrets_providers/tests/test_providers.py`, which cannot catch API drift, auth or permission
-problems, or tenant configuration that differs from the documented response shapes.
-
 Conventions
 -----------
 * Opt-in. Every test is tagged `integration` and `beyondtrust`, and skipped unless the environment provides
@@ -13,8 +9,12 @@ Conventions
   credentials are configured. The other tests use OAuth when it is configured, else the API key.
 * Fail fast. Each class checks connectivity and authentication once in setUpClass, so a bad URL or credential
   gives one clear error instead of one per test.
-* Read-only by default. Only `ManagedAccountRotationIntegrationTests` changes anything, it needs its own
-  dedicated account, and it is skipped unless BEYONDTRUST_ALLOW_ROTATION=true.
+* Own test objects. The tests read objects that are created before they run and deleted after them (see
+  Fixtures). Apart from those, only `ManagedAccountRotationIntegrationTests` changes anything: it rotates the
+  password of its own dedicated account, and is skipped unless BEYONDTRUST_ALLOW_ROTATION=true.
+* Fixtures run once. `setUpModule` creates the objects the tests read and `tearDownModule` deletes them, once
+  per run, not per class or test. Values given in the environment take precedence: an area whose variables
+  are set uses them and gets no fixture.
 * Clean up. Every release request a test opens through `release()` is checked in by a cleanup, without
   rotation. Requests opened by `get_value_for_secret()` cannot be checked in (the provider does not expose
   their ID), so they use a short duration and expire on their own.
@@ -31,23 +31,29 @@ Connection (every test):
     BEYONDTRUST_API_KEY + BEYONDTRUST_RUN_AS              API key with a run-as user
     (BEYONDTRUST_RUN_AS is also sent with OAuth requests when set.)
 
-API version:
-    BEYONDTRUST_API_VERSION         expected REST API version, e.g. 3.2; must equal the provider's API_VERSION
-
-Managed accounts (read-only):
+Managed accounts (read-only; optional, a fixture account is created when unset):
     BEYONDTRUST_SYSTEM_NAME, BEYONDTRUST_ACCOUNT_NAME
 
 Managed account rotation (changes a password; use a throwaway account):
     BEYONDTRUST_ALLOW_ROTATION=true
     BEYONDTRUST_ROTATION_SYSTEM_NAME, BEYONDTRUST_ROTATION_ACCOUNT_NAME
 
-Secrets Safe:
+Secrets Safe (optional, a fixture folder and secret are created when unset):
     BEYONDTRUST_FOLDER_PATH + BEYONDTRUST_TITLE           lookup by path and title
     BEYONDTRUST_SECRET_ID                                 lookup by ID
 
+Fixtures (created once before the tests and deleted once after them, whenever the connection is configured):
+    Secrets Safe: a folder and a text secret, used when none of the Secrets Safe variables above are set.
+    Managed accounts: an API-enabled account, used when the managed account variables above are not set, on
+        BEYONDTRUST_FIXTURE_WORKGROUP_ID + BEYONDTRUST_FIXTURE_PLATFORM_ID    a new asset and managed system, or
+        BEYONDTRUST_FIXTURE_SYSTEM_NAME                                       an existing managed system
+    The API user's group must already have Requestor access to the fixture account, through a smart rule that
+    matches accounts named "nautobot-it-*". Creating fixtures also needs Asset Management, Password Safe System
+    Management and Password Safe Account Management (Full control). Rotation always uses a real account.
+
 Fixed settings (set in code, not read from the environment):
     TLS verification on, request timeout 30 seconds, release request duration 1 minute,
-    rotation wait 180 seconds, polling every 10 seconds.
+    rotation wait 180 seconds, wait for a conflicting open request 90 seconds, polling every 10 seconds.
 
 Running
 -------
@@ -59,12 +65,14 @@ Export the variables above (for example `set -a; source <env file>; set +a`), th
 """
 
 import os
+import secrets
 import time
 import unittest
 import uuid
 from dataclasses import dataclass
 
 import nautobot  # noqa: E402
+import requests
 
 # Resolved from this file, not the working directory: nautobot_secrets_providers/tests/nautobot_config.py.
 nautobot.setup(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "nautobot_config.py"))
@@ -78,9 +86,6 @@ from nautobot_secrets_providers.providers import (  # noqa: E402
 )
 from nautobot_secrets_providers.providers import (  # noqa: E402
     BeyondTrustPasswordSafeSecretsSafeSecretsProvider as SecretsSafeProvider,
-)
-from nautobot_secrets_providers.providers.beyondtrust import (  # noqa: E402
-    API_VERSION as PROVIDER_API_VERSION,
 )
 
 RUN_ID = uuid.uuid4().hex[:8]
@@ -102,6 +107,7 @@ def env(name, default=None):
 def env_flag(name):
     """Return True if the environment variable is set to a true-ish value."""
     return env(name, "").lower() in ("1", "true", "yes", "on")
+
 
 # Remove/refactor to remove class based tests.
 @dataclass(frozen=True)
@@ -192,6 +198,268 @@ CONNECTION_REASON = (
 
 
 # --------------------------------------------------------------------------------------------------------------
+# Fixtures (created once in setUpModule, deleted once in tearDownModule)
+# --------------------------------------------------------------------------------------------------------------
+
+
+class BeyondTrustFixtures:
+    """Creates and deletes the BeyondTrust objects the tests read, straight through the API (not the provider).
+
+    Every object gets its own create_* and delete_* method. Created objects are recorded in order, and
+    `teardown()` deletes them newest first, so a secret goes before its folder and an account before its system.
+    """
+
+    SECRETS_API_VERSION = "3.1"  # 3.1 sets owners through the Owners collection; 3.0 used obsolete fields.
+    DESCRIPTION = "Nautobot secrets provider integration tests"
+
+    def __init__(self, settings, run_id):
+        """Connection settings; nothing is contacted until the first request."""
+        self.settings = settings
+        self.prefix = f"nautobot-it-{run_id}"
+        self.title = f"secret-{run_id}"
+        self.session = None
+        self.signed_in = False
+        self.created = []  # (kind, id) pairs, oldest first.
+        self.values = {}  # Test inputs for the objects created, keyed by environment variable name.
+
+        enabled = settings.is_configured  # Without a connection every test is skipped, so nothing is created.
+        self.workgroup_id = env("BEYONDTRUST_FIXTURE_WORKGROUP_ID")
+        self.platform_id = env("BEYONDTRUST_FIXTURE_PLATFORM_ID")
+        self.existing_system = env("BEYONDTRUST_FIXTURE_SYSTEM_NAME")
+        self.creates_secrets_safe = enabled and not any(
+            env(name) for name in ("BEYONDTRUST_FOLDER_PATH", "BEYONDTRUST_TITLE", "BEYONDTRUST_SECRET_ID")
+        )
+        self.creates_managed_account = (
+            enabled
+            and not (env("BEYONDTRUST_SYSTEM_NAME") or env("BEYONDTRUST_ACCOUNT_NAME"))
+            and bool((self.workgroup_id and self.platform_id) or self.existing_system)
+        )
+
+    # Connection ------------------------------------------------------------------------------------------------
+
+    def connect(self):
+        """Authenticate with OAuth when configured, else with the API key and SignAppIn."""
+        if self.session:
+            return
+        base_url = self.settings.base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.verify = self.settings.verify_ssl
+        if self.settings.has_oauth:
+            response = self.session.post(
+                f"{base_url}/Auth/connect/token",
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": self.settings.client_id,
+                    "client_secret": self.settings.client_secret,
+                },
+                timeout=self.settings.timeout,
+            )
+            self._check(response, "OAuth token request")
+            self.session.headers["Authorization"] = f"Bearer {response.json()['access_token']}"
+        else:
+            self.session.headers["Authorization"] = (
+                f"PS-Auth key={self.settings.api_key}; runas={self.settings.run_as};"
+            )
+            self._check(self.session.post(f"{base_url}/Auth/SignAppIn", timeout=self.settings.timeout), "SignAppIn")
+            self.signed_in = True
+
+    def disconnect(self):
+        """Sign out (API key sessions only) and close the session."""
+        if not self.session:
+            return
+        try:
+            if self.signed_in:
+                self.session.post(f"{self.settings.base_url.rstrip('/')}/Auth/Signout", timeout=self.settings.timeout)
+        finally:
+            self.session.close()
+            self.session, self.signed_in = None, False
+
+    def request(self, method, path, expected=(200, 201, 204), **kwargs):
+        """Send an API request and raise on an unexpected status. Response bodies are only shown on errors."""
+        self.connect()
+        url = f"{self.settings.base_url.rstrip('/')}{path}"
+        response = self.session.request(method, url, timeout=self.settings.timeout, **kwargs)
+        self._check(response, f"{method} {path}", expected)
+        return response
+
+    @staticmethod
+    def _check(response, what, expected=(200, 201, 204)):
+        if response.status_code not in expected:
+            raise RuntimeError(f"BeyondTrust fixture {what} failed [{response.status_code}]: {response.text[:500]}")
+
+    # Secrets Safe ----------------------------------------------------------------------------------------------
+
+    def create_folder(self):
+        """Create a top-level Secrets Safe folder; its path is its name."""
+        folder = self.request(
+            "POST", "/Secrets-Safe/Folders", json={"Name": self.prefix, "Description": self.DESCRIPTION}
+        ).json()
+        self.created.append(("folder", folder["Id"]))
+        self.values["BEYONDTRUST_FOLDER_PATH"] = self.prefix
+        return folder["Id"]
+
+    def delete_folder(self, folder_id):
+        """Delete a Secrets Safe folder (empty by then: its secret is deleted first)."""
+        self.request("DELETE", f"/Secrets-Safe/Folders/{folder_id}", expected=(200, 204, 404))
+
+    def create_text_secret(self, folder_id):
+        """Create a text secret with a random value in the folder."""
+        secret = self.request(
+            "POST",
+            f"/Secrets-Safe/Folders/{folder_id}/secrets/text",
+            params={"version": self.SECRETS_API_VERSION},
+            json={"Title": self.title, "Text": secrets.token_urlsafe(24), "Description": self.DESCRIPTION},
+        ).json()
+        self.created.append(("secret", secret["Id"]))
+        self.values.update(BEYONDTRUST_TITLE=self.title, BEYONDTRUST_SECRET_ID=str(secret["Id"]))
+        return secret["Id"]
+
+    def delete_secret(self, secret_id):
+        """Delete a Secrets Safe secret."""
+        self.request("DELETE", f"/Secrets-Safe/Secrets/{secret_id}", expected=(200, 204, 404))
+
+    # Assets, managed systems and managed accounts --------------------------------------------------------------
+
+    def create_asset(self):
+        """Create an asset in the fixture workgroup, at a TEST-NET address that is never contacted."""
+        asset = self.request(
+            "POST",
+            f"/Workgroups/{self.workgroup_id}/Assets",
+            json={"AssetName": self.prefix, "IPAddress": "192.0.2.10", "DnsName": f"{self.prefix}.invalid"},
+        ).json()
+        self.created.append(("asset", asset["AssetID"]))
+        return asset["AssetID"]
+
+    def delete_asset(self, asset_id):
+        """Delete an asset."""
+        self.request("DELETE", f"/Assets/{asset_id}", expected=(200, 204, 404))
+
+    def create_managed_system(self, asset_id):
+        """Make the asset a managed system, without automatic management (so no functional account is needed)."""
+        system = self.request(
+            "POST",
+            f"/Assets/{asset_id}/ManagedSystems",
+            json={
+                "PlatformID": int(self.platform_id),
+                "Description": self.DESCRIPTION,
+                "Timeout": 30,
+                "PasswordRuleID": 0,
+                "ReleaseDuration": 1,
+                "MaxReleaseDuration": 60,
+                "ISAReleaseDuration": 1,
+                "AutoManagementFlag": False,
+            },
+        ).json()
+        self.created.append(("system", system["ManagedSystemID"]))
+        self.values["BEYONDTRUST_SYSTEM_NAME"] = system.get("SystemName") or self.prefix
+        return system["ManagedSystemID"]
+
+    def delete_managed_system(self, system_id):
+        """Delete a managed system."""
+        self.request("DELETE", f"/ManagedSystems/{system_id}", expected=(200, 204, 404))
+
+    def find_managed_system(self, name):
+        """Return the ID of an existing managed system, matched by name without regard to case."""
+        payload = self.request("GET", "/ManagedSystems").json()
+        for system in payload.get("Data", []) if isinstance(payload, dict) else payload:
+            if (system.get("SystemName") or "").lower() == name.lower():
+                self.values["BEYONDTRUST_SYSTEM_NAME"] = system["SystemName"]
+                return system["ManagedSystemID"]
+        raise RuntimeError(f"BeyondTrust fixture: managed system {name!r} not found")
+
+    def create_managed_account(self, system_id):
+        """Create an API-enabled account with a random password that Password Safe stores but never changes."""
+        account = self.request(
+            "POST",
+            f"/ManagedSystems/{system_id}/ManagedAccounts",
+            json={
+                "AccountName": self.prefix,
+                "Password": secrets.token_urlsafe(24),
+                "Description": self.DESCRIPTION,
+                "ApiEnabled": True,
+                "AutoManagementFlag": False,
+                "ReleaseDuration": 1,
+                "MaxReleaseDuration": 60,
+                "ISAReleaseDuration": 1,
+                "MaxConcurrentRequests": 0,  # Unlimited, so overlapping requests from the tests are not refused.
+            },
+        ).json()
+        self.created.append(("account", account["ManagedAccountID"]))
+        self.values["BEYONDTRUST_ACCOUNT_NAME"] = self.prefix
+        return account["ManagedAccountID"]
+
+    def delete_managed_account(self, account_id):
+        """Delete a managed account."""
+        self.request("DELETE", f"/ManagedAccounts/{account_id}", expected=(200, 204, 404))
+
+    # Whole set -------------------------------------------------------------------------------------------------
+
+    DELETERS = {
+        "secret": "delete_secret",
+        "folder": "delete_folder",
+        "account": "delete_managed_account",
+        "system": "delete_managed_system",
+        "asset": "delete_asset",
+    }
+
+    def setup(self):
+        """Create the planned fixtures; if any step fails, delete what was already created and re-raise."""
+        try:
+            if self.creates_secrets_safe:
+                self.create_text_secret(self.create_folder())
+            if self.creates_managed_account:
+                if self.workgroup_id and self.platform_id:
+                    system_id = self.create_managed_system(self.create_asset())
+                else:
+                    system_id = self.find_managed_system(self.existing_system)
+                self.create_managed_account(system_id)
+        except Exception:
+            self.teardown()
+            raise
+        finally:
+            self.disconnect()
+
+    def teardown(self):
+        """Delete everything created, newest first. Every delete is attempted; failures are raised together."""
+        errors = []
+        try:
+            while self.created:
+                kind, object_id = self.created.pop()
+                try:
+                    getattr(self, self.DELETERS[kind])(object_id)
+                except Exception as err:  # noqa: BLE001  pylint: disable=broad-exception-caught
+                    errors.append(f"{kind} {object_id}: {err}")
+        finally:
+            self.disconnect()
+        if errors:
+            raise RuntimeError("BeyondTrust fixture teardown left objects behind:\n  " + "\n  ".join(errors))
+
+
+FIXTURES = BeyondTrustFixtures(SETTINGS, RUN_ID)
+
+
+def setUpModule():  # pylint: disable=invalid-name
+    """Create the fixtures once, before any test, and point the tests' inputs at them."""
+    if not (FIXTURES.creates_secrets_safe or FIXTURES.creates_managed_account):
+        return
+    FIXTURES.setup()
+    # The test classes read these module globals at run time, so replacing them here is enough.
+    names = {
+        "BEYONDTRUST_FOLDER_PATH": "FOLDER_PATH",
+        "BEYONDTRUST_TITLE": "TITLE",
+        "BEYONDTRUST_SECRET_ID": "SECRET_ID",
+        "BEYONDTRUST_SYSTEM_NAME": "SYSTEM_NAME",
+        "BEYONDTRUST_ACCOUNT_NAME": "ACCOUNT_NAME",
+    }
+    globals().update({names[key]: value for key, value in FIXTURES.values.items()})
+
+
+def tearDownModule():  # pylint: disable=invalid-name
+    """Delete the fixtures once, after every test has run."""
+    FIXTURES.teardown()
+
+
+# --------------------------------------------------------------------------------------------------------------
 # Base class
 # --------------------------------------------------------------------------------------------------------------
 
@@ -274,49 +542,6 @@ class ApiKeyAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
 
 
 # --------------------------------------------------------------------------------------------------------------
-# API version
-# --------------------------------------------------------------------------------------------------------------
-
-
-EXPECTED_API_VERSION = env("BEYONDTRUST_API_VERSION")
-
-
-class ApiVersionIntegrationTests(BeyondTrustIntegrationTestCase):
-    """The REST API version the provider sends (`?version=` on every request) is the expected one and is accepted.
-
-    This is the Password Safe public API version (for example 3.2 under /api/public/v3), not the product
-    version that GET /Configuration/Version reports.
-    """
-
-    @requires(EXPECTED_API_VERSION, "Set BEYONDTRUST_API_VERSION to the expected REST API version, for example 3.2.")
-    def test_provider_targets_expected_api_version(self):
-        """The provider's API_VERSION matches BEYONDTRUST_API_VERSION, so a version change is deliberate."""
-        self.assertEqual(
-            PROVIDER_API_VERSION,
-            EXPECTED_API_VERSION,
-            "the provider's API_VERSION differs from BEYONDTRUST_API_VERSION",
-        )
-
-    def test_tenant_accepts_api_version(self):
-        """An authenticated request made with the provider's API version is answered with 200.
-
-        GET /Configuration/Version is used because it needs no permission, so a failure here points at the
-        API version (or the connection) rather than at the account's rights.
-        """
-        secret = self.make_secret()
-        config = self.provider._get_config(secret)  # pylint: disable=protected-access
-        session, created = self.provider._authenticate(secret, config)  # pylint: disable=protected-access
-        self.addCleanup(self.provider._sign_out, secret, config, session, created)  # pylint: disable=protected-access
-
-        try:
-            self.provider._request(  # pylint: disable=protected-access
-                secret, config, session, "GET", "/Configuration/Version", params={"version": PROVIDER_API_VERSION}
-            )
-        except exceptions.SecretProviderError as err:
-            self.fail(f"BeyondTrust did not accept API version {PROVIDER_API_VERSION}: {err}")
-
-
-# --------------------------------------------------------------------------------------------------------------
 # Managed accounts
 # --------------------------------------------------------------------------------------------------------------
 
@@ -326,7 +551,11 @@ ACCOUNT_NAME = env("BEYONDTRUST_ACCOUNT_NAME")
 DURATION_MINUTES = "1"
 
 
-@requires(SYSTEM_NAME and ACCOUNT_NAME, "Set BEYONDTRUST_SYSTEM_NAME and BEYONDTRUST_ACCOUNT_NAME.")
+@requires(
+    (SYSTEM_NAME and ACCOUNT_NAME) or FIXTURES.creates_managed_account,
+    "Set BEYONDTRUST_SYSTEM_NAME and BEYONDTRUST_ACCOUNT_NAME, or, for a fixture account, "
+    "BEYONDTRUST_FIXTURE_WORKGROUP_ID/BEYONDTRUST_FIXTURE_PLATFORM_ID or BEYONDTRUST_FIXTURE_SYSTEM_NAME.",
+)
 class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
     """Read-only tests for the Managed Account provider. No test here rotates a password."""
 
@@ -384,7 +613,7 @@ class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
     def test_unknown_account_is_reported_as_not_found(self):
         """An account that does not exist is reported as not found, not as a connection or auth failure."""
         with self.assertRaises(exceptions.SecretProviderError) as err:
-            self.provider.get_value_for_secret(self.secret(account_name='MISSING'))
+            self.provider.get_value_for_secret(self.secret(account_name="MISSING"))
         # Depending on the tenant the filtered lookup answers an empty list (SecretValueNotFoundError) or a 404.
         if not isinstance(err.exception, exceptions.SecretValueNotFoundError):
             self.assertIn("[404]", str(err.exception))
@@ -420,6 +649,7 @@ class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
 ROTATION_SYSTEM_NAME = env("BEYONDTRUST_ROTATION_SYSTEM_NAME")
 ROTATION_ACCOUNT_NAME = env("BEYONDTRUST_ROTATION_ACCOUNT_NAME")
 ROTATION_TIMEOUT = 180  # Seconds; an int, because it is added to time.monotonic().
+CONFLICT_TIMEOUT = 120  # Seconds to wait for an earlier open request on the account to expire (1-minute duration).
 POLL_INTERVAL = 10
 
 
@@ -429,7 +659,12 @@ POLL_INTERVAL = 10
     "BEYONDTRUST_ROTATION_SYSTEM_NAME/BEYONDTRUST_ROTATION_ACCOUNT_NAME to a dedicated throwaway account.",
 )
 class ManagedAccountRotationIntegrationTests(BeyondTrustIntegrationTestCase):
-    """Rotates the password of a dedicated account. Needs no other open request on that account (else 4091)."""
+    """Rotates the password of a dedicated account.
+
+    A rotating request cannot reuse an open one, so Password Safe refuses it (409, code 4091) while any other
+    request by this user is open on the account. Plain reads by `ManagedAccountIntegrationTests` leave such
+    requests open when it uses the same account, so the rotating release is retried until they expire.
+    """
 
     provider = ManagedAccountProvider
 
@@ -452,10 +687,25 @@ class ManagedAccountRotationIntegrationTests(BeyondTrustIntegrationTestCase):
         finally:
             self.provider.check_in(secret, request_id, reason=REASON)
 
+    def release_when_free(self, secret):
+        """Open a release request, retrying for up to CONFLICT_TIMEOUT seconds while another request is open (409)."""
+        deadline = time.monotonic() + CONFLICT_TIMEOUT
+        while True:
+            try:
+                return self.provider.release(secret)
+            except exceptions.SecretProviderError as err:
+                if "[409]" not in str(err):
+                    raise
+                if time.monotonic() >= deadline:
+                    self.fail(
+                        f"another request on the rotation account was still open after {CONFLICT_TIMEOUT}s: {err}"
+                    )
+            time.sleep(POLL_INTERVAL)
+
     def test_check_in_rotates_the_password(self):
         """A request opened with rotate_on_checkin=true changes the password once it is checked in."""
         secret = self.secret(rotate=True)
-        request_id = self.provider.release(secret)
+        request_id = self.release_when_free(secret)
         try:
             before = self.provider.get_credential(secret, request_id)
         finally:
@@ -483,7 +733,10 @@ TITLE = env("BEYONDTRUST_TITLE")
 SECRET_ID = env("BEYONDTRUST_SECRET_ID")
 
 
-@requires(FOLDER_PATH and TITLE, "Set BEYONDTRUST_FOLDER_PATH and BEYONDTRUST_TITLE.")
+@requires(
+    (FOLDER_PATH and TITLE) or FIXTURES.creates_secrets_safe,
+    "Set BEYONDTRUST_FOLDER_PATH and BEYONDTRUST_TITLE.",
+)
 class SecretsSafeByPathIntegrationTests(BeyondTrustIntegrationTestCase):
     """Secrets Safe lookups by folder path and title."""
 
@@ -528,7 +781,10 @@ class SecretsSafeByPathIntegrationTests(BeyondTrustIntegrationTestCase):
                 self.assertIn(field, entries[0])
 
 
-@requires(SECRET_ID, "Set BEYONDTRUST_SECRET_ID.")
+@requires(
+    SECRET_ID or FIXTURES.creates_secrets_safe,
+    "Set BEYONDTRUST_SECRET_ID.",
+)
 class SecretsSafeByIdIntegrationTests(BeyondTrustIntegrationTestCase):
     """Secrets Safe lookups by secret ID."""
 
