@@ -1174,20 +1174,19 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProviderTestCase(TestCase):
 
     @requests_mock.Mocker()
     def test_release_request_payload(self, mock):
-        """The release request carries the resolved IDs, duration and rotation flag."""
+        """The release request carries the resolved IDs, duration, reason and reuse option."""
         self._mock_auth(mock, self.base_url)
         self._mock_account(mock, self.base_url)
         mock.post(f"{self.base_url}/requests", json=4211, status_code=201)
         mock.get(f"{self.base_url}/credentials/4211", json="s3cret-password")
 
         secret = Secret.objects.create(
-            name="core-switch-account-rotate",
+            name="core-switch-account-explicit",
             provider=self.provider.slug,
             parameters={
                 "system_name": "sw01.sitea",
                 "account_name": "network_admin",
                 "duration_minutes": "15",
-                "rotate_on_checkin": "true",
                 "reason": "planned maintenance",
             },
         )
@@ -1203,13 +1202,13 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProviderTestCase(TestCase):
                 "AccountId": 200,
                 "DurationMinutes": 15,
                 "Reason": "planned maintenance",
-                "RotateOnCheckin": True,
+                "ConflictOption": "reuse",
             },
         )
 
     @requests_mock.Mocker()
-    def test_release_request_payload_default_no_rotation(self, mock):
-        """A read with no rotate_on_checkin parameter does not rotate and reuses an open request."""
+    def test_release_request_payload_defaults(self, mock):
+        """A read with no duration or reason uses the defaults and reuses an open request."""
         self._mock_auth(mock, self.base_url)
         self._mock_account(mock, self.base_url)
         mock.post(f"{self.base_url}/requests", json=4211, status_code=201)
@@ -1220,7 +1219,8 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProviderTestCase(TestCase):
 
         release = [call for call in mock.request_history if call.path.endswith("/requests")][0]
         payload = release.json()
-        self.assertNotIn("RotateOnCheckin", payload)
+        self.assertEqual(payload["DurationMinutes"], 5)
+        self.assertEqual(payload["Reason"], "Nautobot secrets provider")
         self.assertEqual(payload["ConflictOption"], "reuse")
 
     @requests_mock.Mocker()
@@ -1284,6 +1284,32 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProviderTestCase(TestCase):
         self.assertEqual(credential.qs["version"], ["3.2"])
 
     @requests_mock.Mocker()
+    def test_base_url_without_api_path_is_normalized(self, mock):
+        """A base_url set to the host alone still calls the /BeyondTrust/api/public/v3 endpoints."""
+        host = "https://beyondtrust.local"
+        api = f"{host}/BeyondTrust/api/public/v3"
+        config = {
+            "nautobot_secrets_providers": {
+                "beyondtrust_password_safe": {
+                    "base_url": host,
+                    "client_id": "fake-client-id",
+                    "client_secret": "fake-client-secret",
+                    "verify_ssl": False,
+                }
+            }
+        }
+        self._mock_auth(mock, api)
+        self._mock_account(mock, api)
+        mock.post(f"{api}/requests", json=4211, status_code=201)
+        mock.get(f"{api}/credentials/4211", json="s3cret-password")
+
+        with self.settings(PLUGINS_CONFIG=config):
+            result = self.provider.get_value_for_secret(self.secret)
+
+        self.assertEqual(result, "s3cret-password")
+        self.assertTrue(mock.request_history[0].url.startswith(f"{api}/Auth/connect/token"))
+
+    @requests_mock.Mocker()
     def test_api_key_auth(self, mock):
         """An API key with a run-as user authenticates without an OAuth token and signs out afterwards."""
         config = {
@@ -1325,19 +1351,6 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProviderTestCase(TestCase):
         paths = [call.path.lower() for call in mock.request_history]
         self.assertFalse(any(path.endswith(("/auth/signappin", "/auth/signout")) for path in paths))
         self.assertEqual(mock.request_history[1].headers["RunAs"], "nautobot_svc")
-
-    @requests_mock.Mocker()
-    def test_check_in_triggers_rotation(self, mock):
-        """Checking a request back in is a separate call, so rotation happens after the credential is used."""
-        self._mock_auth(mock, self.base_url)
-        # Password Safe returns 204 No Content on a successful check-in.
-        mock.put(f"{self.base_url}/Requests/4211/Checkin", status_code=204)
-
-        with self.settings(PLUGINS_CONFIG=self.plugin_config):
-            self.provider.check_in(self.secret, 4211, reason="done")
-
-        check_in = [call for call in mock.request_history if call.method == "PUT"][0]
-        self.assertEqual(check_in.json(), {"Reason": "done"})
 
     def test_invalid_configuration_is_rejected(self):
         """An incomplete BeyondTrust configuration raises SecretProviderError with a clear message."""
@@ -1384,30 +1397,6 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProviderTestCase(TestCase):
                 self.provider.get_value_for_secret(self.secret)
 
         self.assertIn("not yet approved", str(err.exception))
-
-    @requests_mock.Mocker()
-    def test_release_returns_request_id(self, mock):
-        """release() returns the request ID so a job can check it in after using the credential."""
-        self._mock_auth(mock, self.base_url)
-        self._mock_account(mock, self.base_url)
-        mock.post(f"{self.base_url}/requests", json=4211, status_code=201)
-
-        with self.settings(PLUGINS_CONFIG=self.plugin_config):
-            request_id = self.provider.release(self.secret)
-
-        self.assertEqual(request_id, 4211)
-
-    @requests_mock.Mocker()
-    def test_get_credential_reads_request_without_opening_another(self, mock):
-        """get_credential() reads the credential for an existing request and opens no new request."""
-        self._mock_auth(mock, self.base_url)
-        mock.get(f"{self.base_url}/credentials/4211", json="s3cret-password")
-
-        with self.settings(PLUGINS_CONFIG=self.plugin_config):
-            result = self.provider.get_credential(self.secret, 4211)
-
-        self.assertEqual(result, "s3cret-password")
-        self.assertFalse(any(call.path.endswith("/requests") for call in mock.request_history))
 
     @requests_mock.Mocker()
     def test_sign_out_failure_does_not_mask_value(self, mock):

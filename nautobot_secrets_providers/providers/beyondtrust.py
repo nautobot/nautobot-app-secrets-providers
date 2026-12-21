@@ -13,6 +13,9 @@ __all__ = (
 
 API_VERSION = "3.2"
 
+# The public REST API lives under this fixed path. `base_url` may omit it, so it is appended when missing.
+API_BASE_PATH = "/BeyondTrust/api/public/v3"
+
 # Some on-prem Password Safe versions return a bare numeric code as the response body instead of a
 # message. Password Safe Cloud returns the message text directly, so this map is only a fallback.
 ERROR_MESSAGES = {
@@ -28,11 +31,6 @@ STATUS_MESSAGES = {
     404: "Object not found where expected.",
     409: "Conflict. The request conflicts with the current state of the resource.",
 }
-
-ROTATE_CHOICES = (
-    ("true", "Rotate on check-in"),
-    ("false", "Do not rotate"),
-)
 
 
 class BeyondTrustPasswordSafeSecretsProvider(SecretsProvider):  # pylint: disable=abstract-method
@@ -158,6 +156,18 @@ class BeyondTrustPasswordSafeSecretsProvider(SecretsProvider):  # pylint: disabl
         return message.strip() or STATUS_MESSAGES.get(response.status_code) or response.text
 
     @classmethod
+    def _base_url(cls, config):
+        """Return the API base URL.
+
+        The user may set `base_url` to the host on its own or to the full API endpoint. Append the fixed
+        public API path when it is missing, so both forms work.
+        """
+        base = config["base_url"].rstrip("/")
+        if not base.lower().endswith(API_BASE_PATH.lower()):
+            base = f"{base}{API_BASE_PATH}"
+        return base
+
+    @classmethod
     def _request(  # pylint: disable=too-many-arguments,too-many-locals
         cls,
         secret,
@@ -171,7 +181,7 @@ class BeyondTrustPasswordSafeSecretsProvider(SecretsProvider):  # pylint: disabl
         expected_status=(200,),
     ):
         """Make an API call to BeyondTrust, mapping its error codes onto Nautobot secret exceptions."""
-        url = f"{config['base_url'].rstrip('/')}{path}"
+        url = f"{cls._base_url(config)}{path}"
         timeout = config.get("timeout", 30)
         headers = dict(session.headers)
         if content_type != "application/json":
@@ -203,9 +213,7 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProvider(BeyondTrustPasswordSa
     """Secrets provider for BeyondTrust Password Safe managed accounts.
 
     Managed accounts are not read directly. A credentials release request is created for the
-    managed account, and the credential is returned for that request. Checking the request back in
-    is what triggers password rotation, so `check_in()` is exposed separately for jobs that need
-    the rotation to happen once the credential has been used.
+    managed account, and the credential is returned for that request.
     """
 
     slug = "beyondtrust-password-safe-managed-account"
@@ -213,7 +221,7 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProvider(BeyondTrustPasswordSa
     description = "Retrieve a managed account credential from BeyondTrust Password Safe through a release request."
 
     class ParametersForm(BootstrapMixin, forms.Form):
-        """Parameters identifying the managed account to release.
+        """Parameters identifying the managed account to read.
 
         All fields are string-valued so that Jinja2 templating against the context object
         (`{{ obj.name }}`) works, as it does for the other providers in this app.
@@ -235,30 +243,11 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProvider(BeyondTrustPasswordSa
             max_length=4,
             help_text="How long the release request stays open, in minutes. Defaults to 5.",
         )
-        rotate_on_checkin = forms.ChoiceField(
-            required=False,
-            choices=ROTATE_CHOICES,
-            initial="false",
-            help_text=(
-                "Ask Password Safe to rotate the password when the request is checked in. "
-                "Defaults to false, so a plain read does not rotate."
-            ),
-        )
         reason = forms.CharField(
             required=False,
             max_length=200,
             help_text="Reason recorded on the release request. Defaults to 'Nautobot secrets provider'.",
         )
-
-    @classmethod
-    def release(cls, secret, obj=None):
-        """Create a credentials release request for the managed account and return its request ID."""
-        config, session, parameters, session_created = cls._prepare(secret, obj)
-        try:
-            account = cls._find_account(secret, config, session, parameters["system_name"], parameters["account_name"])
-            return cls._create_request(secret, config, session, account, parameters)
-        finally:
-            cls._sign_out(secret, config, session, session_created)
 
     @classmethod
     def get_value_for_secret(cls, secret, obj=None, **kwargs):
@@ -275,48 +264,6 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProvider(BeyondTrustPasswordSa
                     cls,
                     f"No credential available for managed account '{parameters['account_name']}' "
                     f"on system '{parameters['system_name']}'.",
-                )
-            return credential
-        finally:
-            cls._sign_out(secret, config, session, session_created)
-
-    @classmethod
-    def check_in(cls, secret, request_id, reason=""):
-        """Check a release request back in, which triggers password rotation.
-
-        Called separately from `get_value_for_secret()` so that a job can use the credential first
-        and then return it, rather than rotating on every read.
-        """
-        config = cls._get_config(secret)
-        session, session_created = cls._authenticate(secret, config)
-        try:
-            return cls._request(
-                secret,
-                config,
-                session,
-                "PUT",
-                f"/Requests/{request_id}/Checkin",
-                data={"Reason": reason},
-                expected_status=(200, 204),
-            )
-        finally:
-            cls._sign_out(secret, config, session, session_created)
-
-    @classmethod
-    def get_credential(cls, secret, request_id):
-        """Return the credential for an existing release request, by request ID.
-
-        `release()` opens a request and returns its ID; this reads the credential for that request
-        without opening another one, so a rotation Job can read the credential and then call
-        `check_in()` on the same request to rotate the password after it has been used.
-        """
-        config = cls._get_config(secret)
-        session, session_created = cls._authenticate(secret, config)
-        try:
-            credential = cls._get_credential(secret, config, session, request_id)
-            if credential is None:
-                raise exceptions.SecretValueNotFoundError(
-                    secret, cls, f"No credential available for request '{request_id}'."
                 )
             return credential
         finally:
@@ -396,15 +343,9 @@ class BeyondTrustPasswordSafeManagedAccountSecretsProvider(BeyondTrustPasswordSa
             "AccountId": account.get("AccountId"),
             "DurationMinutes": duration_minutes,
             "Reason": parameters.get("reason") or "Nautobot secrets provider",
+            # Reuse an already-open request for the same account instead of failing with a conflict.
+            "ConflictOption": "reuse",
         }
-        if str(parameters.get("rotate_on_checkin", "false")).lower() == "true":
-            # A rotation needs its own request. Reusing an already-open request (for example one left
-            # by an earlier plain read) would carry no RotateOnCheckin, so the later check-in would
-            # return 204 without rotating the password. Without ConflictOption, Password Safe returns
-            # a conflict (4091) when an open request exists, instead of reusing it silently.
-            data["RotateOnCheckin"] = True
-        else:
-            data["ConflictOption"] = "reuse"
 
         response = cls._request(secret, config, session, "POST", "/requests", data=data, expected_status=(200, 201))
         payload = cls._payload(response)
