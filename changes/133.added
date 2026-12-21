@@ -1,0 +1,1 @@
+Added the BeyondTrust Password Safe secrets providers: Managed Account (reads a managed account credential through a release request) and Secrets Safe (Text or Credential secrets read by folder path and title, or by secret ID).
