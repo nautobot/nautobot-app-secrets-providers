@@ -44,9 +44,9 @@ Secrets Safe (optional, a fixture folder and secret are created when unset):
 
 Fixtures (created once before the tests and deleted once after them, whenever the connection is configured):
     Secrets Safe: a folder and a text secret, used when none of the Secrets Safe variables above are set.
-    Managed accounts: an API-enabled account, used when the managed account variables above are not set, on
-        BEYONDTRUST_FIXTURE_WORKGROUP_ID + BEYONDTRUST_FIXTURE_PLATFORM_ID    a new asset and managed system, or
-        BEYONDTRUST_FIXTURE_SYSTEM_NAME                                       an existing managed system
+    Managed accounts: an API-enabled account, used when the managed account variables above are not set, on a
+        new asset and managed system in workgroup 1 on platform 1 (BeyondTrustFixtures.WORKGROUP_ID and
+        PLATFORM_ID). Set BeyondTrustFixtures.EXISTING_SYSTEM_NAME to use an existing managed system instead.
     The API user's group must already have Requestor access to the fixture account, through a smart rule that
     matches accounts named "nautobot-it-*". Creating fixtures also needs Asset Management, Password Safe System
     Management and Password Safe Account Management (Full control). Rotation always uses a real account.
@@ -209,6 +209,11 @@ class BeyondTrustFixtures:
     `teardown()` deletes them newest first, so a secret goes before its folder and an account before its system.
     """
 
+    # Where the fixture account goes. Fixed in code; change them here to match the tenant.
+    WORKGROUP_ID = 1  # Workgroup for the new asset (1 is normally the default "BeyondTrust Workgroup").
+    PLATFORM_ID = 1  # Platform of the new managed system (1 is normally Windows; see GET /Platforms).
+    EXISTING_SYSTEM_NAME = None  # Name of an existing managed system to use instead of creating one.
+
     SECRETS_API_VERSION = "3.1"  # 3.1 sets owners through the Owners collection; 3.0 used obsolete fields.
     DESCRIPTION = "Nautobot secrets provider integration tests"
 
@@ -223,16 +228,11 @@ class BeyondTrustFixtures:
         self.values = {}  # Test inputs for the objects created, keyed by environment variable name.
 
         enabled = settings.is_configured  # Without a connection every test is skipped, so nothing is created.
-        self.workgroup_id = env("BEYONDTRUST_FIXTURE_WORKGROUP_ID")
-        self.platform_id = env("BEYONDTRUST_FIXTURE_PLATFORM_ID")
-        self.existing_system = env("BEYONDTRUST_FIXTURE_SYSTEM_NAME")
         self.creates_secrets_safe = enabled and not any(
             env(name) for name in ("BEYONDTRUST_FOLDER_PATH", "BEYONDTRUST_TITLE", "BEYONDTRUST_SECRET_ID")
         )
-        self.creates_managed_account = (
-            enabled
-            and not (env("BEYONDTRUST_SYSTEM_NAME") or env("BEYONDTRUST_ACCOUNT_NAME"))
-            and bool((self.workgroup_id and self.platform_id) or self.existing_system)
+        self.creates_managed_account = enabled and not (
+            env("BEYONDTRUST_SYSTEM_NAME") or env("BEYONDTRUST_ACCOUNT_NAME")
         )
 
     # Connection ------------------------------------------------------------------------------------------------
@@ -324,7 +324,7 @@ class BeyondTrustFixtures:
         """Create an asset in the fixture workgroup, at a TEST-NET address that is never contacted."""
         asset = self.request(
             "POST",
-            f"/Workgroups/{self.workgroup_id}/Assets",
+            f"/Workgroups/{self.WORKGROUP_ID}/Assets",
             json={"AssetName": self.prefix, "IPAddress": "192.0.2.10", "DnsName": f"{self.prefix}.invalid"},
         ).json()
         self.created.append(("asset", asset["AssetID"]))
@@ -340,7 +340,7 @@ class BeyondTrustFixtures:
             "POST",
             f"/Assets/{asset_id}/ManagedSystems",
             json={
-                "PlatformID": int(self.platform_id),
+                "PlatformID": self.PLATFORM_ID,
                 "Description": self.DESCRIPTION,
                 "Timeout": 30,
                 "PasswordRuleID": 0,
@@ -408,10 +408,10 @@ class BeyondTrustFixtures:
             if self.creates_secrets_safe:
                 self.create_text_secret(self.create_folder())
             if self.creates_managed_account:
-                if self.workgroup_id and self.platform_id:
-                    system_id = self.create_managed_system(self.create_asset())
+                if self.EXISTING_SYSTEM_NAME:
+                    system_id = self.find_managed_system(self.EXISTING_SYSTEM_NAME)
                 else:
-                    system_id = self.find_managed_system(self.existing_system)
+                    system_id = self.create_managed_system(self.create_asset())
                 self.create_managed_account(system_id)
         except Exception:
             self.teardown()
@@ -553,8 +553,7 @@ DURATION_MINUTES = "1"
 
 @requires(
     (SYSTEM_NAME and ACCOUNT_NAME) or FIXTURES.creates_managed_account,
-    "Set BEYONDTRUST_SYSTEM_NAME and BEYONDTRUST_ACCOUNT_NAME, or, for a fixture account, "
-    "BEYONDTRUST_FIXTURE_WORKGROUP_ID/BEYONDTRUST_FIXTURE_PLATFORM_ID or BEYONDTRUST_FIXTURE_SYSTEM_NAME.",
+    "Set BEYONDTRUST_SYSTEM_NAME and BEYONDTRUST_ACCOUNT_NAME.",
 )
 class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
     """Read-only tests for the Managed Account provider. No test here rotates a password."""
