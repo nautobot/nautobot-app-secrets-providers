@@ -1,0 +1,66 @@
+---
+# BeyondTrust Password Safe live integration tests.
+#
+# Runs nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py against a real Password Safe
+# Cloud tenant, but only when the BeyondTrust provider, its live tests or this workflow change.
+#
+# The tests are read-only. Before they run, setUpModule creates the objects they read (a Secrets Safe folder and
+# text secret, and a managed account) and tearDownModule deletes them afterward.
+name: "BeyondTrust Integration Tests"
+
+concurrency:  # One run at a time: runs share one tenant, its smart rule and the fixture system's workgroup.
+  group: "beyondtrust-live-tests"
+  cancel-in-progress: false  # Cancelling mid-run would skip the fixture teardown.
+
+on:  # yamllint disable-line rule:truthy
+  push:
+    branches:
+      - "main"
+      - "develop"
+    paths:
+      - "nautobot_secrets_providers/providers/beyondtrust.py"
+      - "nautobot_secrets_providers/tests/live/beyond_trust/**"
+      - ".github/workflows/live_integration_tests.yml"
+  pull_request:
+    paths:
+      - "nautobot_secrets_providers/providers/beyondtrust.py"
+      - "nautobot_secrets_providers/tests/live/beyond_trust/**"
+      - ".github/workflows/live_integration_tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: "read"
+
+env:
+  LIVE_TEST_FILE: "nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py"
+
+jobs:
+  beyondtrust-live-tests:
+    name: "BeyondTrust live integration tests"
+    # Pull requests from forks do not receive repository secrets; skip them instead of failing in strict mode.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 20
+    environment: "beyondtrust"
+    env:
+      # Fail, rather than skip, any test whose configuration is missing, so the job cannot pass by skipping.
+      BEYONDTRUST_INTEGRATION_STRICT: "true"
+      # Connection: OAuth client credentials and an API key with a run-as user (strict mode runs both auth tests).
+      BEYONDTRUST_BASE_URL: "${{ vars.BEYONDTRUST_BASE_URL }}"
+      BEYONDTRUST_CLIENT_ID: "${{ secrets.BEYONDTRUST_CLIENT_ID }}"
+      BEYONDTRUST_CLIENT_SECRET: "${{ secrets.BEYONDTRUST_CLIENT_SECRET }}"
+      BEYONDTRUST_API_KEY: "${{ secrets.BEYONDTRUST_API_KEY }}"
+      BEYONDTRUST_RUN_AS: "${{ secrets.BEYONDTRUST_RUN_AS }}"
+    steps:
+      - name: "Check out repository code"
+        uses: "actions/checkout@v4"
+      - name: "Setup environment"
+        uses: "networktocode/gh-action-setup-poetry-environment@v7"
+        with:
+          poetry-version: "2.1.3"
+      - name: "Run BeyondTrust live integration tests"
+        # SimpleTestCase only: no database or Redis service is needed. The fixtures are created and deleted
+        # inside this step, by setUpModule and tearDownModule.
+        run: "poetry run python \"${LIVE_TEST_FILE}\" -v"
