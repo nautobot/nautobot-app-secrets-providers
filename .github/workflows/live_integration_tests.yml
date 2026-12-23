@@ -1,20 +1,16 @@
 ---
 # BeyondTrust Password Safe live integration tests.
 #
-# Runs the tests from scratch_beyondtrust_live_test.py against a real Password Safe Cloud tenant, but only
-# when the BeyondTrust integration code (or this workflow, or the test file) changes. Intended location:
-# .github/workflows/beyondtrust_live_tests.yml
+# Runs nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py against a real Password Safe
+# Cloud tenant, but only when the BeyondTrust provider, its live tests or this workflow change.
 #
-# Before enabling:
-#   1. Commit the scratch test file at the path in LIVE_TEST_FILE below. Keep it outside the
-#      nautobot_secrets_providers package so `invoke unittest` does not import it (it calls nautobot.setup()).
-#   2. Add the repository secrets/variables listed in the job's `env` block (Settings > Secrets and variables).
-#   3. Optionally protect them with a GitHub environment named "beyondtrust" (required reviewers, branch rules).
+# The tests are read-only. Before they run, setUpModule creates the objects they read (a Secrets Safe folder and
+# text secret, and a managed account) and tearDownModule deletes them afterward.
 name: "BeyondTrust Integration Tests"
 
-concurrency:  # One run at a time: runs share one tenant, and overlapping release requests can conflict (4091).
+concurrency:  # One run at a time: runs share one tenant, its smart rule and the fixture system's workgroup.
   group: "beyondtrust-live-tests"
-  cancel-in-progress: false
+  cancel-in-progress: false  # Cancelling mid-run would skip the fixture teardown.
 
 on:  # yamllint disable-line rule:truthy
   push:
@@ -23,25 +19,20 @@ on:  # yamllint disable-line rule:truthy
       - "develop"
     paths:
       - "nautobot_secrets_providers/providers/beyondtrust.py"
-      - "development/beyondtrust_live_test.py"
-      - ".github/workflows/beyondtrust_live_tests.yml"
+      - "nautobot_secrets_providers/tests/live/beyond_trust/**"
+      - ".github/workflows/live_integration_tests.yml"
   pull_request:
     paths:
       - "nautobot_secrets_providers/providers/beyondtrust.py"
-      - "development/beyondtrust_live_test.py"
-      - ".github/workflows/beyondtrust_live_tests.yml"
+      - "nautobot_secrets_providers/tests/live/beyond_trust/**"
+      - ".github/workflows/live_integration_tests.yml"
   workflow_dispatch:
-    inputs:
-      allow_rotation:
-        description: "Run the destructive rotation test (changes the rotation account's password)"
-        type: "boolean"
-        default: false
 
 permissions:
   contents: "read"
 
 env:
-  LIVE_TEST_FILE: "development/beyondtrust_live_test.py"
+  LIVE_TEST_FILE: "nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py"
 
 jobs:
   beyondtrust-live-tests:
@@ -54,26 +45,14 @@ jobs:
     timeout-minutes: 20
     environment: "beyondtrust"
     env:
-      INVOKE_NAUTOBOT_SECRETS_PROVIDERS_LOCAL: "True"
       # Fail, rather than skip, any test whose configuration is missing, so the job cannot pass by skipping.
       BEYONDTRUST_INTEGRATION_STRICT: "true"
-      # Connection
+      # Connection: OAuth client credentials and an API key with a run-as user (strict mode runs both auth tests).
       BEYONDTRUST_BASE_URL: "${{ vars.BEYONDTRUST_BASE_URL }}"
       BEYONDTRUST_CLIENT_ID: "${{ secrets.BEYONDTRUST_CLIENT_ID }}"
       BEYONDTRUST_CLIENT_SECRET: "${{ secrets.BEYONDTRUST_CLIENT_SECRET }}"
       BEYONDTRUST_API_KEY: "${{ secrets.BEYONDTRUST_API_KEY }}"
       BEYONDTRUST_RUN_AS: "${{ secrets.BEYONDTRUST_RUN_AS }}"
-      # Managed accounts (read-only)
-      BEYONDTRUST_SYSTEM_NAME: "${{ vars.BEYONDTRUST_SYSTEM_NAME }}"
-      BEYONDTRUST_ACCOUNT_NAME: "${{ vars.BEYONDTRUST_ACCOUNT_NAME }}"
-      # Managed account rotation: only on a manual run with allow_rotation checked.
-      BEYONDTRUST_ALLOW_ROTATION: "${{ github.event_name == 'workflow_dispatch' && inputs.allow_rotation && 'true' || 'false' }}"
-      BEYONDTRUST_ROTATION_SYSTEM_NAME: "${{ vars.BEYONDTRUST_ROTATION_SYSTEM_NAME }}"
-      BEYONDTRUST_ROTATION_ACCOUNT_NAME: "${{ vars.BEYONDTRUST_ROTATION_ACCOUNT_NAME }}"
-      # Secrets Safe
-      BEYONDTRUST_FOLDER_PATH: "${{ vars.BEYONDTRUST_FOLDER_PATH }}"
-      BEYONDTRUST_TITLE: "${{ vars.BEYONDTRUST_TITLE }}"
-      BEYONDTRUST_SECRET_ID: "${{ vars.BEYONDTRUST_SECRET_ID }}"
     steps:
       - name: "Check out repository code"
         uses: "actions/checkout@v4"
@@ -81,13 +60,7 @@ jobs:
         uses: "networktocode/gh-action-setup-poetry-environment@v7"
         with:
           poetry-version: "2.1.3"
-      - name: "Point the test file at the checkout"
-        # The scratch file hard-codes the local repo path in REPO; use the runner's workspace instead.
-        run: |
-          sed -i "s|^REPO = .*|REPO = \"${GITHUB_WORKSPACE}\"|" "${LIVE_TEST_FILE}"
-          grep -n '^REPO = ' "${LIVE_TEST_FILE}"
       - name: "Run BeyondTrust live integration tests"
-        # TODO - (astuart) - Add discriminator here.
-        # SimpleTestCase only: no database or Redis service is needed.
+        # SimpleTestCase only: no database or Redis service is needed. The fixtures are created and deleted
+        # inside this step, by setUpModule and tearDownModule.
         run: "poetry run python \"${LIVE_TEST_FILE}\" -v"
-

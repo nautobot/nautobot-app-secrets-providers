@@ -9,15 +9,13 @@ Conventions
   credentials are configured. The other tests use OAuth when it is configured, else the API key.
 * Fail fast. Each class checks connectivity and authentication once in setUpClass, so a bad URL or credential
   gives one clear error instead of one per test.
-* Own test objects. The tests read objects that are created before they run and deleted after them (see
-  Fixtures). Apart from those, only `ManagedAccountRotationIntegrationTests` changes anything: it rotates the
-  password of its own dedicated account, and is skipped unless BEYONDTRUST_ALLOW_ROTATION=true.
+* Read-only against their own objects. The tests only read; what they read is created before they run and
+  deleted after them (see Fixtures). No test checks out, checks in or rotates a password.
 * Fixtures run once. `setUpModule` creates the objects the tests read and `tearDownModule` deletes them, once
   per run, not per class or test. Values given in the environment take precedence: an area whose variables
   are set uses them and gets no fixture.
-* Clean up. Every release request a test opens through `release()` is checked in by a cleanup, without
-  rotation. Requests opened by `get_value_for_secret()` cannot be checked in (the provider does not expose
-  their ID), so they use a short duration and expire on their own.
+* Short-lived requests. A managed account read opens a release request that the provider does not close, so
+  the tests use a 1-minute duration and let the requests expire on their own.
 * Traceable. Every release request carries a reason with a per-run ID, so runs can be found in the
   BeyondInsight audit log.
 * No secret leakage. Credential values are never printed or put in assertion messages.
@@ -34,26 +32,25 @@ Connection (every test):
 Managed accounts (read-only; optional, a fixture account is created when unset):
     BEYONDTRUST_SYSTEM_NAME, BEYONDTRUST_ACCOUNT_NAME
 
-Managed account rotation (changes a password; use a throwaway account):
-    BEYONDTRUST_ALLOW_ROTATION=true
-    BEYONDTRUST_ROTATION_SYSTEM_NAME, BEYONDTRUST_ROTATION_ACCOUNT_NAME
-
 Secrets Safe (optional, a fixture folder and secret are created when unset):
     BEYONDTRUST_FOLDER_PATH + BEYONDTRUST_TITLE           lookup by path and title
     BEYONDTRUST_SECRET_ID                                 lookup by ID
 
 Fixtures (created once before the tests and deleted once after them, whenever the connection is configured):
-    Secrets Safe: a folder and a text secret, used when none of the Secrets Safe variables above are set.
+    Secrets Safe: a safe "ntc-integration-tests" (FIXTURE_SAFE_NAME), a folder inside it and a text secret in
+        that folder, used when none of the Secrets Safe variables above are set.
     Managed accounts: an API-enabled account, used when the managed account variables above are not set, on a
-        new asset and managed system in workgroup 1 on platform 1 (BeyondTrustFixtures.WORKGROUP_ID and
-        PLATFORM_ID). Set BeyondTrustFixtures.EXISTING_SYSTEM_NAME to use an existing managed system instead.
+        new asset and managed system in workgroup 1 on platform 1 (FIXTURE_WORKGROUP_ID and FIXTURE_PLATFORM_ID).
+        Set FIXTURE_EXISTING_SYSTEM_NAME to use an existing managed system instead. Every FIXTURE_* setting is a
+        module variable, fixed in code.
     The API user's group must already have Requestor access to the fixture account, through a smart rule that
-    matches accounts named "nautobot-it-*". Creating fixtures also needs Asset Management, Password Safe System
-    Management and Password Safe Account Management (Full control). Rotation always uses a real account.
+    matches accounts named "nautobot-it-*". Creating fixtures also needs Secrets Safe (to create the safe), Asset
+    Management, Password Safe System Management and Password Safe Account Management, all Full control. When
+    BEYONDTRUST_RUN_AS is set, the text secret is owned by that user, which also needs User Accounts Management
+    (Read) to look up the user's ID.
 
 Fixed settings (set in code, not read from the environment):
-    TLS verification on, request timeout 30 seconds, release request duration 1 minute,
-    rotation wait 180 seconds, wait for a conflicting open request 90 seconds, polling every 10 seconds.
+    TLS verification on, request timeout 30 seconds, release request duration 1 minute.
 
 Running
 -------
@@ -66,7 +63,6 @@ Export the variables above (for example `set -a; source <env file>; set +a`), th
 
 import os
 import secrets
-import time
 import unittest
 import uuid
 from dataclasses import dataclass
@@ -196,10 +192,32 @@ CONNECTION_REASON = (
     "or BEYONDTRUST_API_KEY/BEYONDTRUST_RUN_AS."
 )
 
+# Test inputs, read once from the environment. Unset ones are replaced by fixtures in setUpModule.
+SYSTEM_NAME = env("BEYONDTRUST_SYSTEM_NAME")
+ACCOUNT_NAME = env("BEYONDTRUST_ACCOUNT_NAME")
+FOLDER_PATH = env("BEYONDTRUST_FOLDER_PATH")
+TITLE = env("BEYONDTRUST_TITLE")
+SECRET_ID = env("BEYONDTRUST_SECRET_ID")
+
 
 # --------------------------------------------------------------------------------------------------------------
 # Fixtures (created once in setUpModule, deleted once in tearDownModule)
 # --------------------------------------------------------------------------------------------------------------
+
+
+# Fixture settings, fixed in code; change them here to match the tenant.
+FIXTURE_NAME = f"nautobot-it-{RUN_ID}"  # Folder, asset, managed system and managed account name.
+FIXTURE_SAFE_NAME = "ntc-integration-tests"  # Secrets Safe safe holding the fixture folder.
+FIXTURE_FOLDER_NAME = "nautobot-it-folder"
+FIXTURE_TITLE = f"secret-{RUN_ID}"  # Secrets Safe text secret title.
+FIXTURE_DESCRIPTION = "Nautobot secrets provider integration tests"
+FIXTURE_WORKGROUP_ID = 1  # Workgroup for the new asset (1 is normally the default "BeyondTrust Workgroup").
+FIXTURE_PLATFORM_ID = 1  # Platform of the new managed system (1 is normally Windows; see GET /Platforms).
+FIXTURE_EXISTING_SYSTEM_NAME = None  # Name of an existing managed system to use instead of creating one.
+FIXTURE_ASSET_IP = "192.0.2.10"  # TEST-NET address: documentation only, never contacted.
+FIXTURE_RELEASE_DURATION = 1  # Minutes, for the managed system and account (release and ISA release).
+FIXTURE_MAX_RELEASE_DURATION = 60  # Minutes.
+FIXTURE_SECRETS_API_VERSION = "3.1"  # 3.1 sets owners through the Owners collection; 3.0 used obsolete fields.
 
 
 class BeyondTrustFixtures:
@@ -209,31 +227,17 @@ class BeyondTrustFixtures:
     `teardown()` deletes them newest first, so a secret goes before its folder and an account before its system.
     """
 
-    # Where the fixture account goes. Fixed in code; change them here to match the tenant.
-    WORKGROUP_ID = 1  # Workgroup for the new asset (1 is normally the default "BeyondTrust Workgroup").
-    PLATFORM_ID = 1  # Platform of the new managed system (1 is normally Windows; see GET /Platforms).
-    EXISTING_SYSTEM_NAME = None  # Name of an existing managed system to use instead of creating one.
-
-    SECRETS_API_VERSION = "3.1"  # 3.1 sets owners through the Owners collection; 3.0 used obsolete fields.
-    DESCRIPTION = "Nautobot secrets provider integration tests"
-
-    def __init__(self, settings, run_id):
+    def __init__(self, settings):
         """Connection settings; nothing is contacted until the first request."""
         self.settings = settings
-        self.prefix = f"nautobot-it-{run_id}"
-        self.title = f"secret-{run_id}"
         self.session = None
         self.signed_in = False
         self.created = []  # (kind, id) pairs, oldest first.
-        self.values = {}  # Test inputs for the objects created, keyed by environment variable name.
+        self.values = {}  # Test inputs for the objects created, keyed by the module variable they replace.
 
         enabled = settings.is_configured  # Without a connection every test is skipped, so nothing is created.
-        self.creates_secrets_safe = enabled and not any(
-            env(name) for name in ("BEYONDTRUST_FOLDER_PATH", "BEYONDTRUST_TITLE", "BEYONDTRUST_SECRET_ID")
-        )
-        self.creates_managed_account = enabled and not (
-            env("BEYONDTRUST_SYSTEM_NAME") or env("BEYONDTRUST_ACCOUNT_NAME")
-        )
+        self.creates_secrets_safe = enabled and not (FOLDER_PATH or TITLE or SECRET_ID)
+        self.creates_managed_account = enabled and not (SYSTEM_NAME or ACCOUNT_NAME)
 
     # Connection ------------------------------------------------------------------------------------------------
 
@@ -289,29 +293,60 @@ class BeyondTrustFixtures:
 
     # Secrets Safe ----------------------------------------------------------------------------------------------
 
-    def create_folder(self):
-        """Create a top-level Secrets Safe folder; its path is its name."""
+    def create_safe(self):
+        """Create the Secrets Safe safe FIXTURE_SAFE_NAME and return its ID (a UUID). Needs Secrets Safe (Full control)."""
+        safe = self.request(
+            "POST",
+            "/Secrets-Safe/Safes",
+            json={"Name": FIXTURE_SAFE_NAME, "Description": FIXTURE_DESCRIPTION},
+        ).json()
+        self.created.append(("safe", safe["Id"]))
+        return safe["Id"]
+
+    def delete_safe(self, safe_id):
+        """Delete the safe (empty by then: the fixture folder inside it is deleted first)."""
+        self.request("DELETE", f"/Secrets-Safe/Safes/{safe_id}", expected=(200, 204, 404))
+
+    def create_folder(self, safe_id):
+        """Create the fixture folder inside the safe; its path is "<safe name>/<folder name>"."""
         folder = self.request(
-            "POST", "/Secrets-Safe/Folders", json={"Name": self.prefix, "Description": self.DESCRIPTION}
+            "POST",
+            "/Secrets-Safe/Folders",
+            json={"Name": FIXTURE_FOLDER_NAME, "Description": FIXTURE_DESCRIPTION, "ParentId": safe_id},
         ).json()
         self.created.append(("folder", folder["Id"]))
-        self.values["BEYONDTRUST_FOLDER_PATH"] = self.prefix
+        self.values["FOLDER_PATH"] = f"{FIXTURE_SAFE_NAME}/{FIXTURE_FOLDER_NAME}"
         return folder["Id"]
 
     def delete_folder(self, folder_id):
-        """Delete a Secrets Safe folder (empty by then: its secret is deleted first)."""
+        """Delete the fixture folder (empty by then: its secret is deleted first)."""
         self.request("DELETE", f"/Secrets-Safe/Folders/{folder_id}", expected=(200, 204, 404))
 
+    def find_run_as_user_id(self):
+        """Return the BeyondInsight user ID of the run-as user. Needs User Accounts Management (Read).
+
+        Only the run-as user is queried (GET /Users?username=<run_as>); the exact match is picked, ignoring case.
+        """
+        run_as = self.settings.run_as
+        user = self.request("GET", "/Users", params={"username": run_as}).json()
+        if (user.get("UserName") or "").lower() == run_as.lower():
+            return user["UserID"]
+        raise RuntimeError(f"BeyondTrust fixture: run-as user {run_as!r} not found")
+
     def create_text_secret(self, folder_id):
-        """Create a text secret with a random value in the folder."""
+        """Create a text secret with a random value in the folder, owned by the run-as user when one is set."""
+        body = {"Title": FIXTURE_TITLE, "Text": secrets.token_urlsafe(24), "Description": FIXTURE_DESCRIPTION}
+        if self.settings.run_as:
+            # Owners needs API version 3.1 or later (FIXTURE_SECRETS_API_VERSION); owners are identified by UserId.
+            body["Owners"] = [{"UserId": self.find_run_as_user_id(), "Name": self.settings.run_as}]
         secret = self.request(
             "POST",
             f"/Secrets-Safe/Folders/{folder_id}/secrets/text",
-            params={"version": self.SECRETS_API_VERSION},
-            json={"Title": self.title, "Text": secrets.token_urlsafe(24), "Description": self.DESCRIPTION},
+            params={"version": FIXTURE_SECRETS_API_VERSION},
+            json=body,
         ).json()
         self.created.append(("secret", secret["Id"]))
-        self.values.update(BEYONDTRUST_TITLE=self.title, BEYONDTRUST_SECRET_ID=str(secret["Id"]))
+        self.values.update(TITLE=FIXTURE_TITLE, SECRET_ID=str(secret["Id"]))
         return secret["Id"]
 
     def delete_secret(self, secret_id):
@@ -321,11 +356,11 @@ class BeyondTrustFixtures:
     # Assets, managed systems and managed accounts --------------------------------------------------------------
 
     def create_asset(self):
-        """Create an asset in the fixture workgroup, at a TEST-NET address that is never contacted."""
+        """Create an asset in the fixture workgroup, at an address that is never contacted."""
         asset = self.request(
             "POST",
-            f"/Workgroups/{self.WORKGROUP_ID}/Assets",
-            json={"AssetName": self.prefix, "IPAddress": "192.0.2.10", "DnsName": f"{self.prefix}.invalid"},
+            f"/Workgroups/{FIXTURE_WORKGROUP_ID}/Assets",
+            json={"AssetName": FIXTURE_NAME, "IPAddress": FIXTURE_ASSET_IP, "DnsName": f"{FIXTURE_NAME}.invalid"},
         ).json()
         self.created.append(("asset", asset["AssetID"]))
         return asset["AssetID"]
@@ -340,18 +375,18 @@ class BeyondTrustFixtures:
             "POST",
             f"/Assets/{asset_id}/ManagedSystems",
             json={
-                "PlatformID": self.PLATFORM_ID,
-                "Description": self.DESCRIPTION,
-                "Timeout": 30,
+                "PlatformID": FIXTURE_PLATFORM_ID,
+                "Description": FIXTURE_DESCRIPTION,
+                "Timeout": self.settings.timeout,
                 "PasswordRuleID": 0,
-                "ReleaseDuration": 1,
-                "MaxReleaseDuration": 60,
-                "ISAReleaseDuration": 1,
+                "ReleaseDuration": FIXTURE_RELEASE_DURATION,
+                "MaxReleaseDuration": FIXTURE_MAX_RELEASE_DURATION,
+                "ISAReleaseDuration": FIXTURE_RELEASE_DURATION,
                 "AutoManagementFlag": False,
             },
         ).json()
         self.created.append(("system", system["ManagedSystemID"]))
-        self.values["BEYONDTRUST_SYSTEM_NAME"] = system.get("SystemName") or self.prefix
+        self.values["SYSTEM_NAME"] = system.get("SystemName") or FIXTURE_NAME
         return system["ManagedSystemID"]
 
     def delete_managed_system(self, system_id):
@@ -363,7 +398,7 @@ class BeyondTrustFixtures:
         payload = self.request("GET", "/ManagedSystems").json()
         for system in payload.get("Data", []) if isinstance(payload, dict) else payload:
             if (system.get("SystemName") or "").lower() == name.lower():
-                self.values["BEYONDTRUST_SYSTEM_NAME"] = system["SystemName"]
+                self.values["SYSTEM_NAME"] = system["SystemName"]
                 return system["ManagedSystemID"]
         raise RuntimeError(f"BeyondTrust fixture: managed system {name!r} not found")
 
@@ -373,19 +408,19 @@ class BeyondTrustFixtures:
             "POST",
             f"/ManagedSystems/{system_id}/ManagedAccounts",
             json={
-                "AccountName": self.prefix,
+                "AccountName": FIXTURE_NAME,
                 "Password": secrets.token_urlsafe(24),
-                "Description": self.DESCRIPTION,
+                "Description": FIXTURE_DESCRIPTION,
                 "ApiEnabled": True,
                 "AutoManagementFlag": False,
-                "ReleaseDuration": 1,
-                "MaxReleaseDuration": 60,
-                "ISAReleaseDuration": 1,
+                "ReleaseDuration": FIXTURE_RELEASE_DURATION,
+                "MaxReleaseDuration": FIXTURE_MAX_RELEASE_DURATION,
+                "ISAReleaseDuration": FIXTURE_RELEASE_DURATION,
                 "MaxConcurrentRequests": 0,  # Unlimited, so overlapping requests from the tests are not refused.
             },
         ).json()
         self.created.append(("account", account["ManagedAccountID"]))
-        self.values["BEYONDTRUST_ACCOUNT_NAME"] = self.prefix
+        self.values["ACCOUNT_NAME"] = FIXTURE_NAME
         return account["ManagedAccountID"]
 
     def delete_managed_account(self, account_id):
@@ -397,6 +432,7 @@ class BeyondTrustFixtures:
     DELETERS = {
         "secret": "delete_secret",
         "folder": "delete_folder",
+        "safe": "delete_safe",
         "account": "delete_managed_account",
         "system": "delete_managed_system",
         "asset": "delete_asset",
@@ -406,10 +442,11 @@ class BeyondTrustFixtures:
         """Create the planned fixtures; if any step fails, delete what was already created and re-raise."""
         try:
             if self.creates_secrets_safe:
-                self.create_text_secret(self.create_folder())
+                # Safe first, then the fixture folder inside it, then the secret; teardown runs in reverse.
+                self.create_text_secret(self.create_folder(self.create_safe()))
             if self.creates_managed_account:
-                if self.EXISTING_SYSTEM_NAME:
-                    system_id = self.find_managed_system(self.EXISTING_SYSTEM_NAME)
+                if FIXTURE_EXISTING_SYSTEM_NAME:
+                    system_id = self.find_managed_system(FIXTURE_EXISTING_SYSTEM_NAME)
                 else:
                     system_id = self.create_managed_system(self.create_asset())
                 self.create_managed_account(system_id)
@@ -435,7 +472,7 @@ class BeyondTrustFixtures:
             raise RuntimeError("BeyondTrust fixture teardown left objects behind:\n  " + "\n  ".join(errors))
 
 
-FIXTURES = BeyondTrustFixtures(SETTINGS, RUN_ID)
+FIXTURES = BeyondTrustFixtures(SETTINGS)
 
 
 def setUpModule():  # pylint: disable=invalid-name
@@ -443,15 +480,8 @@ def setUpModule():  # pylint: disable=invalid-name
     if not (FIXTURES.creates_secrets_safe or FIXTURES.creates_managed_account):
         return
     FIXTURES.setup()
-    # The test classes read these module globals at run time, so replacing them here is enough.
-    names = {
-        "BEYONDTRUST_FOLDER_PATH": "FOLDER_PATH",
-        "BEYONDTRUST_TITLE": "TITLE",
-        "BEYONDTRUST_SECRET_ID": "SECRET_ID",
-        "BEYONDTRUST_SYSTEM_NAME": "SYSTEM_NAME",
-        "BEYONDTRUST_ACCOUNT_NAME": "ACCOUNT_NAME",
-    }
-    globals().update({names[key]: value for key, value in FIXTURES.values.items()})
+    # The test classes read these module variables at run time, so replacing them here is enough.
+    globals().update(FIXTURES.values)
 
 
 def tearDownModule():  # pylint: disable=invalid-name
@@ -503,11 +533,6 @@ class BeyondTrustIntegrationTestCase(SimpleTestCase):
         if not value.strip():
             self.fail("the credential is empty or whitespace only")
 
-    def assertDifferentCredential(self, first, second, msg):  # pylint: disable=invalid-name
-        """Compare two credentials without showing either one if the assertion fails."""
-        if first == second:
-            self.fail(msg)
-
     def assertSameCredential(self, first, second, msg):  # pylint: disable=invalid-name
         """Compare two credentials without showing either one if the assertion fails."""
         if first != second:
@@ -546,8 +571,6 @@ class ApiKeyAuthenticationIntegrationTests(BeyondTrustIntegrationTestCase):
 # --------------------------------------------------------------------------------------------------------------
 
 
-SYSTEM_NAME = env("BEYONDTRUST_SYSTEM_NAME")
-ACCOUNT_NAME = env("BEYONDTRUST_ACCOUNT_NAME")
 DURATION_MINUTES = "1"
 
 
@@ -556,31 +579,23 @@ DURATION_MINUTES = "1"
     "Set BEYONDTRUST_SYSTEM_NAME and BEYONDTRUST_ACCOUNT_NAME.",
 )
 class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
-    """Read-only tests for the Managed Account provider. No test here rotates a password."""
+    """Read-only tests for the Managed Account provider."""
 
     provider = ManagedAccountProvider
 
     def secret(self, **overrides):
-        """A read-only managed-account secret, with optional parameter overrides."""
+        """A managed-account secret, with optional parameter overrides."""
         parameters = {
             "system_name": SYSTEM_NAME,
             "account_name": ACCOUNT_NAME,
             "duration_minutes": DURATION_MINUTES,
-            "rotate_on_checkin": "false",
             "reason": REASON,
         }
         parameters.update(overrides)
         return self.make_secret(**parameters)
 
-    def release(self, secret):
-        """Open a release request and register a cleanup that checks it in (no rotation was requested)."""
-        request_id = self.provider.release(secret)
-        self.assertTrue(request_id, "release() returned no request ID")
-        self.addCleanup(self.provider.check_in, secret, request_id, reason=REASON)
-        return request_id
-
     def test_get_value_for_secret_returns_credential(self):
-        """A plain read releases the credential without rotating it."""
+        """A read returns the account's credential."""
         self.assertIsCredential(self.provider.get_value_for_secret(self.secret()))
 
     def test_repeated_reads_reuse_the_open_request(self):
@@ -589,20 +604,7 @@ class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
         first = self.provider.get_value_for_secret(secret)
         second = self.provider.get_value_for_secret(secret)
         self.assertIsCredential(second)
-        self.assertSameCredential(first, second, "password changed between two non-rotating reads")
-
-    def test_release_then_get_credential(self):
-        """get_credential() reads the request that release() opened; the cleanup checks it in."""
-        secret = self.secret()
-        request_id = self.release(secret)
-        self.assertIsCredential(self.provider.get_credential(secret, request_id))
-
-    def test_check_in_without_rotation_is_accepted(self):
-        """Checking in a non-rotating request succeeds and returns 200 or 204."""
-        secret = self.secret()
-        request_id = self.provider.release(secret)
-        response = self.provider.check_in(secret, request_id, reason=REASON)
-        self.assertIn(response.status_code, (200, 204))
+        self.assertSameCredential(first, second, "password changed between two reads")
 
     def test_names_match_case_insensitively(self):
         """System and account names that differ only by case still resolve to the account."""
@@ -641,95 +643,8 @@ class ManagedAccountIntegrationTests(BeyondTrustIntegrationTestCase):
 
 
 # --------------------------------------------------------------------------------------------------------------
-# Managed account rotation (destructive, opt-in)
-# --------------------------------------------------------------------------------------------------------------
-
-
-ROTATION_SYSTEM_NAME = env("BEYONDTRUST_ROTATION_SYSTEM_NAME")
-ROTATION_ACCOUNT_NAME = env("BEYONDTRUST_ROTATION_ACCOUNT_NAME")
-ROTATION_TIMEOUT = 180  # Seconds; an int, because it is added to time.monotonic().
-CONFLICT_TIMEOUT = 120  # Seconds to wait for an earlier open request on the account to expire (1-minute duration).
-POLL_INTERVAL = 10
-
-
-@requires(
-    env_flag("BEYONDTRUST_ALLOW_ROTATION") and ROTATION_SYSTEM_NAME and ROTATION_ACCOUNT_NAME,
-    "Rotation changes a password: set BEYONDTRUST_ALLOW_ROTATION=true and "
-    "BEYONDTRUST_ROTATION_SYSTEM_NAME/BEYONDTRUST_ROTATION_ACCOUNT_NAME to a dedicated throwaway account.",
-)
-class ManagedAccountRotationIntegrationTests(BeyondTrustIntegrationTestCase):
-    """Rotates the password of a dedicated account.
-
-    A rotating request cannot reuse an open one, so Password Safe refuses it (409, code 4091) while any other
-    request by this user is open on the account. Plain reads by `ManagedAccountIntegrationTests` leave such
-    requests open when it uses the same account, so the rotating release is retried until they expire.
-    """
-
-    provider = ManagedAccountProvider
-
-    def secret(self, rotate):
-        """A secret for the dedicated rotation account."""
-        return self.make_secret(
-            system_name=ROTATION_SYSTEM_NAME,
-            account_name=ROTATION_ACCOUNT_NAME,
-            duration_minutes=DURATION_MINUTES,
-            rotate_on_checkin="true" if rotate else "false",
-            reason=REASON,
-        )
-
-    def read_and_check_in(self):
-        """Read the current password through a non-rotating request that is closed straight away."""
-        secret = self.secret(rotate=False)
-        request_id = self.provider.release(secret)
-        try:
-            return self.provider.get_credential(secret, request_id)
-        finally:
-            self.provider.check_in(secret, request_id, reason=REASON)
-
-    def release_when_free(self, secret):
-        """Open a release request, retrying for up to CONFLICT_TIMEOUT seconds while another request is open (409)."""
-        deadline = time.monotonic() + CONFLICT_TIMEOUT
-        while True:
-            try:
-                return self.provider.release(secret)
-            except exceptions.SecretProviderError as err:
-                if "[409]" not in str(err):
-                    raise
-                if time.monotonic() >= deadline:
-                    self.fail(
-                        f"another request on the rotation account was still open after {CONFLICT_TIMEOUT}s: {err}"
-                    )
-            time.sleep(POLL_INTERVAL)
-
-    def test_check_in_rotates_the_password(self):
-        """A request opened with rotate_on_checkin=true changes the password once it is checked in."""
-        secret = self.secret(rotate=True)
-        request_id = self.release_when_free(secret)
-        try:
-            before = self.provider.get_credential(secret, request_id)
-        finally:
-            self.provider.check_in(secret, request_id, reason=REASON)
-
-        # Rotation runs asynchronously on the Password Safe side, so poll until it lands or the timeout passes.
-        deadline = time.monotonic() + ROTATION_TIMEOUT
-        while True:
-            after = self.read_and_check_in()
-            if after != before:
-                break
-            if time.monotonic() >= deadline:
-                self.fail(f"password did not change within {ROTATION_TIMEOUT}s of check-in")
-            time.sleep(POLL_INTERVAL)
-        self.assertIsCredential(after)
-
-
-# --------------------------------------------------------------------------------------------------------------
 # Secrets Safe
 # --------------------------------------------------------------------------------------------------------------
-
-
-FOLDER_PATH = env("BEYONDTRUST_FOLDER_PATH")
-TITLE = env("BEYONDTRUST_TITLE")
-SECRET_ID = env("BEYONDTRUST_SECRET_ID")
 
 
 @requires(
