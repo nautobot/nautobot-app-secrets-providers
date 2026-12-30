@@ -42,7 +42,7 @@ jobs:
         # if: "github.event_name != 'workflow_dispatch'"
         uses: "dorny/paths-filter@v4.0.3"
         with:
-          base: develop
+          # base: "develop"
           filters: |
             beyondtrust:
               - "nautobot_secrets_providers/providers/beyondtrust.py"
@@ -56,6 +56,9 @@ jobs:
         uses: "networktocode/gh-action-setup-poetry-environment@v7"
         with:
           poetry-version: "2.1.3"
+          python-version: "3.12"
+          # The action defaults to "--only dev", which skips nautobot and the other main dependencies.
+          poetry-install-options: "--all-extras"
       - name: "Run BeyondTrust live integration tests"
         if: "github.event_name == 'workflow_dispatch' || steps.filter.outputs.beyondtrust == 'true'"
         env:
