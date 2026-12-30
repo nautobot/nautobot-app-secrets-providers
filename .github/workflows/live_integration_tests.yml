@@ -28,21 +28,18 @@ jobs:
   live-integration-tests:
     name: "Live integration tests"
     # Pull requests from forks do not receive repository secrets; skip them instead of failing in strict mode.
-    # if: >-
-    #  github.event_name != 'pull_request' ||
-    #  github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: "ubuntu-latest"
     timeout-minutes: 30
-    environment: "integrationtests"
     steps:
       - name: "Check out repository code"
         uses: "actions/checkout@v4"
       - name: "Detect changed providers"
         id: "filter"
-        # if: "github.event_name != 'workflow_dispatch'"
         uses: "dorny/paths-filter@v4.0.3"
         with:
-          # base: "develop"
           filters: |
             beyondtrust:
               - "nautobot_secrets_providers/providers/beyondtrust.py"
@@ -57,8 +54,7 @@ jobs:
         with:
           poetry-version: "2.1.3"
           python-version: "3.12"
-          # The action defaults to "--only dev", which skips nautobot and the other main dependencies.
-          poetry-install-options: "--all-extras"
+          poetry-install-options: "--only main"
       - name: "Run BeyondTrust live integration tests"
         if: "github.event_name == 'workflow_dispatch' || steps.filter.outputs.beyondtrust == 'true'"
         env:
@@ -68,7 +64,7 @@ jobs:
           BEYONDTRUST_CLIENT_ID: "${{ secrets.BEYONDTRUST_CLIENT_ID }}"
           BEYONDTRUST_CLIENT_SECRET: "${{ secrets.BEYONDTRUST_CLIENT_SECRET }}"
           BEYONDTRUST_API_KEY: "${{ secrets.BEYONDTRUST_API_KEY }}"
-          BEYONDTRUST_RUN_AS: "${{ secrets.BEYONDTRUST_RUN_AS }}"
+          BEYONDTRUST_RUN_AS: "${{ vars.BEYONDTRUST_RUN_AS }}"
         # SimpleTestCase only: no database or Redis service is needed. setUpModule and tearDownModule create and
         # delete the fixtures inside this step.
         run: "poetry run python nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py -v"
