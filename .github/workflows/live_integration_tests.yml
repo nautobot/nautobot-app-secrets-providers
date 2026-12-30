@@ -39,6 +39,7 @@ jobs:
         if: "github.event_name != 'workflow_dispatch'"
         uses: "dorny/paths-filter@v4.0.3"
         with:
+          base: develop
           filters: |
             beyondtrust:
               - "nautobot_secrets_providers/providers/beyondtrust.py"
