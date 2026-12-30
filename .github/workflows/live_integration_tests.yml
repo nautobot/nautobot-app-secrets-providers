@@ -15,6 +15,9 @@ on:  # yamllint disable-line rule:truthy
       - "main"
       - "develop"
   pull_request:
+    branches:
+      - "main"
+      - "develop"
   workflow_dispatch:
 
 permissions:
