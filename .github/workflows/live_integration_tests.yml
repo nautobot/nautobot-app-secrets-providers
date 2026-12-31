@@ -68,6 +68,6 @@ jobs:
         # SimpleTestCase only: no database or Redis service is needed. setUpModule and tearDownModule create and
         # delete the fixtures inside this step.
         run: "poetry run python nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py -v"
-      - name: "Run HashiCorp live integration tests (placeholder)"
+      - name: "Run HashiCorp live integration tests (example placeholder)"
         if: "github.event_name == 'workflow_dispatch' || steps.filter.outputs.hashicorp == 'true'"
         run: "echo \"HashiCorp provider changed: its live integration tests would run here.\""
