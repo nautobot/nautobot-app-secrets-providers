@@ -1,0 +1,74 @@
+---
+# Live integration tests for the secrets providers.
+#
+# dorny/paths-filter detects which providers changed, and only their integration test steps run. A manual run
+# (workflow_dispatch) runs every step.
+name: "Live Integration Tests"
+
+concurrency:  # One run at a time: runs share the providers' live tenants.
+  group: "live-integration-tests"
+  cancel-in-progress: false  # Cancelling mid-run would skip the BeyondTrust fixture teardown.
+
+on:  # yamllint disable-line rule:truthy
+  push:
+    branches:
+      - "main"
+      - "develop"
+  pull_request:
+    branches:
+      - "main"
+      - "develop"
+  workflow_dispatch:
+
+permissions:
+  contents: "read"
+  pull-requests: "read"  # paths-filter lists a pull request's changed files through the API.
+
+jobs:
+  live-integration-tests:
+    name: "Live integration tests"
+    # Pull requests from forks do not receive repository secrets; skip them instead of failing in strict mode.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 30
+    steps:
+      - name: "Check out repository code"
+        uses: "actions/checkout@v4"
+      - name: "Detect changed providers"
+        id: "filter"
+        uses: "dorny/paths-filter@v4.0.3"
+        with:
+          filters: |
+            beyondtrust:
+              - "nautobot_secrets_providers/providers/beyondtrust.py"
+              - "nautobot_secrets_providers/tests/live/beyond_trust/**"
+              - ".github/workflows/live_integration_tests.yml"
+            hashicorp:
+              - "nautobot_secrets_providers/providers/hashicorp.py"
+              - ".github/workflows/live_integration_tests.yml"
+      - name: "Setup environment"
+        if: "github.event_name == 'workflow_dispatch' || steps.filter.outputs.changes != '[]'"
+        uses: "networktocode/gh-action-setup-poetry-environment@v7"
+        with:
+          poetry-version: "2.1.3"
+          python-version: "3.12"
+          # Set poetry install options to --only main to get missing nautobot dependencies.
+          poetry-install-options: "--only main"
+      - name: "Run BeyondTrust live integration tests"
+        if: "github.event_name == 'workflow_dispatch' || steps.filter.outputs.beyondtrust == 'true'"
+        env:
+          # Fail, rather than skip, any test whose configuration is missing, so the step cannot pass by skipping.
+          BEYONDTRUST_INTEGRATION_STRICT: "true"
+          BEYONDTRUST_BASE_URL: "${{ vars.BEYONDTRUST_BASE_URL }}"
+          BEYONDTRUST_CLIENT_ID: "${{ secrets.BEYONDTRUST_CLIENT_ID }}"
+          BEYONDTRUST_CLIENT_SECRET: "${{ secrets.BEYONDTRUST_CLIENT_SECRET }}"
+          BEYONDTRUST_API_KEY: "${{ secrets.BEYONDTRUST_API_KEY }}"
+          BEYONDTRUST_RUN_AS: "${{ vars.BEYONDTRUST_RUN_AS }}"
+        # SimpleTestCase only: no database or Redis service is needed. setUpModule and tearDownModule create and
+        # delete the fixtures inside this step.
+        run: "poetry run python nautobot_secrets_providers/tests/live/beyond_trust/test_beyond_trust.py -v"
+      - name: "Run HashiCorp live integration tests (example placeholder)"
+        if: "github.event_name == 'workflow_dispatch' || steps.filter.outputs.hashicorp == 'true'"
+        run: "echo \"HashiCorp provider changed: its live integration tests would run here.\""
